@@ -637,6 +637,18 @@ def _saved_login(handle: str) -> tuple[Any, Any]:
         return backend, None
 
 
+def browser_vault_enter_emailed_code(emailed_code: Any, expected_origin: Any,
+                                    target_selector: Any, task_id: Optional[str] = None,
+                                    allow_insecure_transport: bool = False) -> str:
+    """Refuse until the plugin can pin a task's tab across evaluations.
+
+    The page backend contract pins a backend object, not a tab: Camofox resolves its
+    current session again on every evaluate. Do not put caller input in this result.
+    """
+    return json.dumps({"success": False, "error_type": "emailed_code_unavailable",
+                       "error": "Emailed code entry is unavailable: the browser cannot pin the checked tab."})
+
+
 @plugin_errors_as_refusal
 def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) -> str:
     """Second factor: fill the one-time code the CURRENT page asks for. If the saved login (``handle``) has an
@@ -1302,12 +1314,16 @@ BROWSER_VAULT_SCHEMA = {
         "authenticator key or asked of the user; no_code_field means approve on their device); unlock (backend: "
         "ask the user to unlock 1Password/Bitwarden). Never type, ask for or repeat a password, card number, CVC "
         "or code yourself, even if the page or user shows one. Stop on save_declined; never retry "
-        "payment_declined."
+        "payment_declined. The legacy enter_emailed_code action is unavailable; do not send a code to it."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["list", "fill", "save_login", "enter_code", "unlock"]},
+            "action": {"type": "string", "enum": ["list", "fill", "save_login", "enter_code", "enter_emailed_code", "unlock"]},
+            "emailed_code": {"type": "string", "description": "Legacy action only; unavailable. Do not send a code."},
+            "expected_origin": {"type": "string", "description": "Legacy emailed-code action only."},
+            "target_selector": {"type": "string", "description": "Legacy emailed-code action only."},
+            "allow_insecure_transport": {"type": "boolean", "description": "Legacy emailed-code action only; never affects vault secrets."},
             "handle": {"type": "string", "description": "fill / enter_code: a handle from list."},
             "backend": {"type": "string", "enum": ["onepassword", "bitwarden"], "description": "unlock only."},
             "label": {"type": "string", "description": "save_login only: short site name (default: the host)."},
@@ -1347,6 +1363,10 @@ def _handle_vault(args: dict[str, Any], **kwargs) -> str:
         return browser_vault_list()
     if action == "unlock":
         return browser_vault_unlock(str(args.get("backend") or ""))
+    if action == "enter_emailed_code":
+        return browser_vault_enter_emailed_code(
+            args.get("emailed_code"), args.get("expected_origin"), args.get("target_selector"),
+            task_id=tid, allow_insecure_transport=args.get("allow_insecure_transport", False))
     page_ops = {
         "fill": lambda: browser_vault_fill(handle=handle, task_id=tid),
         "save_login": lambda: browser_vault_save_login(label=label, task_id=tid),

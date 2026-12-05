@@ -142,6 +142,8 @@ _RE_OTP = re.compile(
     r"\b(?:one[\s-]?time|verification|security|auth(?:entication|enticator)?|2fa|two[\s-]?factor|mfa|totp|otp|"
     r"passcode|sms)\b.*\b(?:code|pin|token)\b|\b(?:otp|totp|2fa|mfa|verification\s*code|passcode)\b"
 )
+_RE_MAGIC_CODE = re.compile(r"\bmagic\s*code\b")
+_MAGIC_COMMERCE_MARKERS = ("promo", "coupon", "discount", "voucher", "giftcard", "checkout", "redeem")
 
 
 def classify_otp_controls(controls: list[LoginControl]) -> list[ClassifiedLoginControl]:
@@ -157,7 +159,11 @@ def classify_otp_controls(controls: list[LoginControl]) -> list[ClassifiedLoginC
             continue
         if c.type not in ("text", "tel", "number", "password", ""):
             continue
-        if _RE_OTP.search(_normalize_text(" ".join(p for p in (c.name, c.label) if p))):
+        searchable = _normalize_text(" ".join(p for p in (c.name, c.label) if p))
+        magic = _RE_MAGIC_CODE.search(searchable)
+        if magic and any(marker in searchable.replace(" ", "") for marker in _MAGIC_COMMERCE_MARKERS):
+            continue
+        if _RE_OTP.search(searchable) or magic:
             out.append(ClassifiedLoginControl(c, 70, "one-time-code"))
     return out
 
