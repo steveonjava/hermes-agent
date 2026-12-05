@@ -671,7 +671,8 @@ def _saved_login(handle: str) -> tuple[Any, Any]:
 # password). A descriptor cannot prove a code's provenance, but it can rule a field out.
 _EMAILED_NON_EMAIL_MARKERS = ("password", "passwd", "totp", "authenticator", "authapp", "authenticationapp",
                               "twofactorapp", "2faapp", "mfaapp", "timebased", "googleauth", "sms", "textmessage",
-                              "recoverycode", "backupcode", "securitykey", "passkey")
+                              "recovery", "backup", "securitykey", "securitytoken", "hardwaretoken", "hardwarekey",
+                              "passkey")
 
 # A direct plain label or a narrowly bounded sibling label container may supply fallback context. The
 # exact nodes are pinned at inspection and checked again, by identity, in the write turn.
@@ -755,13 +756,17 @@ _EMAILED_INSPECT_JS = r"""((cfg) => {
 # or submits; it dispatches only the input and change events a typed value needs. A page handler may still
 # react to those events and submit by itself.
 _EMAILED_WRITE_JS = r"""((cfg) => {
+  "use strict";
   const refuse = (why) => ({ __proto__: null, refused: why });
+  // The origin comes first and nothing page-controlled runs before it: this script carries the code, and a
+  // page on another origin must not get to observe a property read (a prototype-chain Proxy on window) or a
+  // caller frame (strict mode hides the function from a stack-trace hook) while the code is in its tab.
+  if (window.location.origin !== cfg.origin) return refuse('origin_changed');
   const attr = 'data-hermes-vault-slot-' + cfg.nonce;
   const targetKey = '__hermes_code_target_' + cfg.nonce, contextKey = '__hermes_code_context_' + cfg.nonce;
   const pinned = window[targetKey], pinnedContext = window[contextKey];
   delete window[targetKey]; delete window[contextKey];
   try {
-    if (window.location.origin !== cfg.origin) return refuse('origin_changed');
     const found = document.querySelectorAll(cfg.selector);
     const stamped = document.querySelectorAll('[' + attr + '="' + cfg.index + '"]');
     if (found.length !== 1 || stamped.length !== 1 || found[0] !== stamped[0] || found[0] !== pinned)
@@ -857,11 +862,17 @@ def _enter_emailed_code_on_page(task_id: str, nonce: str, origin: str, code: str
     descriptors = re.sub(r"[^a-z0-9]", "", (control.name + " " + control.label).lower())
     if (any(marker in descriptors for marker in _EMAILED_NON_EMAIL_MARKERS)
             or "password" in control.autocomplete.lower()
+            or any(token.startswith("cc-") for token in control.autocomplete.lower().split())
             or not classify_otp_controls([control])
             or (control.max_length and len(code) > control.max_length)):
         return failure("target_invalid")
     payload = json.dumps({"origin": origin, "selector": selector, "nonce": nonce, "index": index,
                           "control": matching[0], "code": code})
+    # Like every stock fill: register the value before it is injected, so a later read-back or page
+    # snapshot of the field is scrubbed from what the model sees.
+    # health: allow PLC0415 -- the redaction registry is only needed once a code is about to be written
+    from agent.redact import register_vault_redaction_value
+    register_vault_redaction_value(code)
     # The code is a secret: only the secret path carries it, so the plugin's transport check applies,
     # a page or backend error is replaced by fixed text, and a human-held screen is refused.
     written = _eval_js_secret(task_id, _emailed_script(_EMAILED_WRITE_JS, nonce) + "(" + payload + ")")
@@ -906,6 +917,10 @@ def browser_vault_enter_emailed_code(emailed_code: Any, expected_origin: Any,
         # health: allow PLC0415 -- only an emailed-code entry needs URL parsing
         from urllib.parse import urlsplit
         url = urlsplit(expected_origin)
+        try:
+            url.port  # an out-of-range port raises here; it is an invalid origin, not a runtime failure
+        except ValueError:
+            return failure("invalid_origin")
         if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
                 or url.password is not None
                 or normalize_origin(expected_origin) != expected_origin):
@@ -1614,7 +1629,8 @@ BROWSER_VAULT_SCHEMA = {
             "label": {"type": "string", "description": "save_login only: short site name (default: the host)."},
             "target": {"type": "string", "enum": ["browser", "preview"],
                        "description": "fill / save_login / enter_code: 'preview' = the Desktop in-app browser "
-                                      "page beside the chat, 'browser' = the managed automation browser."},
+                                      "page beside the chat, 'browser' = the managed automation browser. "
+                                      "enter_emailed_code accepts only 'browser' (the default) and refuses 'preview'."},
         },
         "required": ["action"],
     },

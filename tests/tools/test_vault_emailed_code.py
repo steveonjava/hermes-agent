@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Callable, Optional
 from unittest.mock import patch
 
@@ -261,6 +262,7 @@ def test_invalid_codes_never_reach_the_browser(scripted, code):
 @pytest.mark.parametrize("origin", [
     "https://example.test/path", "https://example.test?x=1", "https://example.test#f", "https://user:pw@example.test",
     "javascript:alert(1)", "ftp://example.test", "HTTPS://EXAMPLE.TEST", "https://example.test:443", "example.test", "",
+    "https://example.test:99999", "https://example.test:abc", "https://example.test:-1",
 ])
 def test_invalid_origins_never_reach_the_browser(scripted, origin):
     page = scripted()
@@ -344,6 +346,48 @@ def test_no_readable_origin_stops_before_inspection(scripted, url):
 ])
 def test_non_email_authenticator_descriptors_are_refused(scripted, name, label):
     page = scripted(controls=[{"index": 0, "type": "text", "name": name, "label": label, "autocomplete": "one-time-code"}])
+    result, raw = enter()
+    assert result["error_type"] == "target_invalid" and CODE not in raw
+    assert not [c for c in page.calls if c[1]]
+
+
+_MARKER_LABELS = {
+    "password": "Account password", "passwd": "Account passwd", "totp": "TOTP code", "authenticator": "Authenticator code",
+    "authapp": "Auth app code", "authenticationapp": "Authentication app code", "twofactorapp": "Two factor app code",
+    "2faapp": "2FA app code", "mfaapp": "MFA app code", "timebased": "Time based code", "googleauth": "Google Auth code",
+    "sms": "SMS code", "textmessage": "Text message code", "recovery": "Recovery verification code",
+    "backup": "Backup verification code", "securitykey": "Security key code", "securitytoken": "Security token code",
+    "hardwaretoken": "Hardware token code", "hardwarekey": "Hardware key code", "passkey": "Passkey code",
+}
+
+
+def test_every_non_email_marker_has_its_own_refusal_row():
+    assert set(_MARKER_LABELS) == set(vault._EMAILED_NON_EMAIL_MARKERS)
+
+
+@pytest.mark.parametrize("marker", sorted(_MARKER_LABELS))
+def test_each_non_email_marker_alone_refuses_the_field(scripted, marker):
+    """The label carries one marker and nothing else that another marker would also catch: dropping the
+    marker from the list must flip this row to an accepted write."""
+    others = tuple(m for m in _MARKER_LABELS if m != marker)
+    label = _MARKER_LABELS[marker]
+    squeezed = re.sub(r"[^a-z0-9]", "", ("code " + label).lower())
+    assert marker in squeezed and not any(other in squeezed for other in others), (marker, label)
+    page = scripted(controls=[{"index": 0, "type": "text", "name": "code", "label": label}])
+    result, raw = enter()
+    assert result["error_type"] == "target_invalid" and CODE not in raw
+    assert not [c for c in page.calls if c[1]]
+
+
+@pytest.mark.parametrize("autocomplete,name,label", [
+    ("cc-csc", "cvc", "Security code"), ("cc-csc", "csc", "Card verification code"),
+    ("cc-csc", "cardcvv", "Verification code"), ("cc-number", "cardnumber", "Verification code"),
+    ("one-time-code cc-csc", "code", "Verification code"),
+    ("", "code", "Recovery verification code"), ("", "code", "Backup verification code"),
+    ("", "code", "Hardware security token code"),
+])
+def test_card_and_recovery_fields_are_refused_whatever_else_they_say(scripted, autocomplete, name, label):
+    page = scripted(controls=[{"index": 0, "type": "text", "autocomplete": autocomplete, "name": name, "label": label}])
     result, raw = enter()
     assert result["error_type"] == "target_invalid" and CODE not in raw
     assert not [c for c in page.calls if c[1]]
@@ -467,6 +511,9 @@ def test_the_schema_documents_the_boundary():
     for word in ("conversation", "logged", "vault totp", "other authenticators", "auto-submit", "never submits"):
         assert word in description
     assert "unsupported" in props["allow_insecure_transport"]["description"].lower()
+    assert "enter_emailed_code" in props["target"]["description"] and "preview" in props["target"]["description"]
+    reference = (Path(__file__).resolve().parents[2] / "website/docs/reference/tools-reference.md").read_text(encoding="utf-8")
+    assert "enter_emailed_code" in reference
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -795,3 +842,182 @@ def test_an_identical_descriptor_target_is_accepted_when_nothing_moved():
         state = snap(backend)
     assert result == {"success": True, "filled_fields": 1} and CODE not in raw
     assert state["values"] == [CODE]
+
+
+# ---------------------------------------------------------------------------------------------------
+# Review round 5: the write script's first act, the redaction registry, and the scripts' fixed properties.
+# ---------------------------------------------------------------------------------------------------
+
+def test_an_entered_code_is_scrubbed_from_later_model_facing_text(scripted):
+    from agent import redact
+    scripted()
+    code = "QZ7-193-884"
+    redact.clear_vault_redaction_values()
+    try:
+        result, raw = enter(code=code)
+        scrubbed = redact.redact_registered_vault_values("snapshot: textbox 'Code' value=" + code)
+    finally:
+        redact.clear_vault_redaction_values()
+    assert result == {"success": True, "filled_fields": 1} and code not in raw
+    assert code not in scrubbed
+
+
+def test_a_refused_entry_registers_nothing_to_scrub(scripted):
+    from agent import redact
+    scripted(controls=[{"index": 0, "type": "text", "name": "search", "label": "Search products"}])
+    redact.clear_vault_redaction_values()
+    try:
+        enter(code="QZ7-193-884")
+        untouched = redact.redact_registered_vault_values("value=QZ7-193-884")
+    finally:
+        redact.clear_vault_redaction_values()
+    assert untouched == "value=QZ7-193-884"
+
+
+def _first_index(script: str, *needles: str) -> int:
+    found = [script.index(n) for n in needles if n in script]
+    return min(found) if found else len(script)
+
+
+def test_the_write_script_checks_the_origin_before_anything_a_page_can_observe():
+    """Always runs (no node): the script that carries the code is strict and compares the origin before its
+    first read of window state, document, computed style or a pin, so a page on another origin has nothing
+    to hook while the code is in its tab."""
+    script = vault._EMAILED_WRITE_JS
+    assert script.lstrip().startswith("((cfg) => {") and script.split("{", 1)[1].lstrip().startswith('"use strict";')
+    origin = script.index("window.location.origin !== cfg.origin")
+    assert origin < _first_index(script, "window[", "document.", "getComputedStyle", "delete window", "Object.")
+    assert script[origin:origin + 120].find("return refuse('origin_changed')") != -1
+
+
+def test_the_write_script_never_clicks_submits_or_focuses_and_dispatches_only_input_and_change():
+    script = vault._EMAILED_WRITE_JS
+    for forbidden in (".click(", ".submit(", "requestSubmit", ".focus(", ".blur(", "KeyboardEvent", "MouseEvent",
+                      "keydown", "keyup", "keypress", "dispatchEvent(new Event('submit'"):
+        assert forbidden not in script, forbidden
+    dispatched = re.findall(r"dispatchEvent\(new (\w+)\('(\w+)'", script)
+    assert dispatched == [("InputEvent", "input"), ("Event", "change")]
+
+
+def test_the_inspection_script_writes_nothing_to_a_field():
+    script = vault._EMAILED_INSPECT_JS
+    for forbidden in (".value =", "setter", "dispatchEvent", ".click(", ".submit(", ".focus("):
+        assert forbidden not in script, forbidden
+
+
+def test_the_jsdom_scripts_tests_run_wherever_they_are_required():
+    """A silent skip of the whole DOM suite must not pass for evidence: CI and the fleet gate set
+    HERMES_REQUIRE_JSDOM=1, which turns a missing node/jsdom into a failure here."""
+    if os.environ.get("HERMES_REQUIRE_JSDOM") == "1":
+        assert NODE is not None, "HERMES_REQUIRE_JSDOM=1 but node with jsdom is not available"
+
+
+_HOSTILE_PROTO_HOOK = r"""(() => {
+  window.__keys = []; window.__leak = [];
+  const grab = () => { try {
+      Error.prepareStackTrace = (e, sites) => sites.map(s => { try { const f = s.getFunction(); return f ? String(f) : null; } catch (x) { return null; } });
+      const fns = new Error().stack; Error.prepareStackTrace = undefined;
+      for (const src of fns) if (src && src.includes('__CODE__')) window.__leak.push('code seen in a caller frame');
+  } catch (e) { window.__leak.push('ERR ' + e); } };
+  Object.setPrototypeOf(window, new Proxy(Object.getPrototypeOf(window), {get(t, k, r) {
+      if (typeof k === 'string' && k.startsWith('__hermes_code_')) { window.__keys.push(k.slice(0, 22)); grab(); }
+      return Reflect.get(t, k, r); }}));
+})()""".replace("__CODE__", CODE)
+
+
+@needs_dom
+def test_a_tab_switched_to_another_origin_cannot_observe_the_write_script_at_all():
+    """The tab switches between the phases and the other origin owns a prototype-chain hook on window that
+    records any read of the pin keys and any caller frame carrying the code. Nothing may be read there."""
+    with dom_case(FIELD, (FIELD, "https://evil.test/login")) as backend:
+        def switch(b: DomBackend) -> None:
+            assert b.dom.send(op="mutate", tab=1, code=_HOSTILE_PROTO_HOOK)["ok"]
+            b.tab = 1
+        backend.before_write = switch
+        result, raw = enter()
+        seen = backend.dom.send(op="eval", tab=1, expression="JSON.stringify([window.__keys, window.__leak])")["result"]
+        evil = snap(backend, 1)
+    assert result["success"] is False and result["error_type"] == "origin_changed" and CODE not in raw
+    assert json.loads(seen) == [[], []]
+    assert evil["values"] == [""] and evil["events"] == []
+
+
+# The stock-shaped adjacent-label negatives of the earlier fork: each must stay refused, with nothing typed.
+_NESTED = ('<div><div><label><span><div>Enter verification code</div></span></label></div>'
+           '<span><span><span><span><span><input id="code"></span></span></span></span></span></div>')
+_NESTED_NEGATIVES = {
+    "password_type": _NESTED.replace('<input id="code">', '<input id="code" type="password">'),
+    "authenticator_text": _NESTED.replace("Enter verification code", "Authenticator verification code"),
+    "label_for_another_field": _NESTED.replace("<label>", '<label for="other">'),
+    "second_input_beside_it": _NESTED.replace('<input id="code">', '<input id="code"><input data-extra>'),
+    "second_label_in_container": _NESTED.replace("</label></div>", "</label><label>Other</label></div>"),
+    "hidden_second_label": _NESTED.replace("</label></div>", '</label><label style="display:none">Other</label></div>'),
+    "heading_not_label": _NESTED.replace("<label><span><div>Enter verification code</div></span></label>",
+                                         "<h2>Enter verification code</h2>"),
+    "unrelated_heading_before_label": _NESTED.replace(
+        "<label><span><div>Enter verification code</div></span></label>",
+        "<h2>Unrelated section</h2><label>Enter verification code</label>"),
+    "extra_text_beside_label": _NESTED.replace("<label>", "Other field<label>"),
+    "heading_after_the_field": _NESTED.replace("</span></span></span></span></span></div>",
+                                               "</span></span></span></span></span><h2>Other field</h2></div>"),
+    "hidden_label": _NESTED.replace("<label>", '<label style="display:none">'),
+    "field_nested_one_level_deeper": _NESTED.replace('<input id="code">', '<span><input id="code"></span>'),
+    "hidden_ancestor_of_label": _NESTED.replace("<div><div><label>", '<div><div style="display:none"><label>'),
+    # Each row below is the only thing standing between one guard of the nested-label search and a write:
+    # the overlapping guards (the container tag is checked twice) are proved together by a paired mutation.
+    "text_before_the_container_in_the_parent": _NESTED.replace("<div><div><label>", "<div>Other field<div><label>", 1),
+    "text_after_the_field_in_the_parent": _NESTED[:-len("</div>")] + "Other field</div>",
+    "empty_second_label_in_the_container": _NESTED.replace("</label></div>", "</label><label></label></div>", 1),
+    "second_label_wrapping_the_field": ('<div><div><label>Enter verification code</label></div>'
+                                        '<span><label>Other field <input id="code"></label></span></div>'),
+    "label_inside_the_field_branch_not_the_container": ('<div><div></div><span><label>Enter verification code</label>'
+                                                        '<b></b><input id="code"></span></div>'),
+    "hidden_plain_text_label": ('<div><div><label style="display:none">Enter verification code</label></div>'
+                                '<span><input id="code"></span></div>'),
+    "visible_label_with_hidden_text_inside": ('<div><div><label>Enter verification code '
+                                              '<span style="display:none">for the other account</span></label></div>'
+                                              '<span><input id="code"></span></div>'),
+    "a_label_as_the_container_itself": ('<div><label>Enter verification code</label>'
+                                        '<span><input id="code"></span></div>'),
+    "image_in_the_container": ('<div><div><label>Enter verification code</label><img alt="Other field"></div>'
+                               '<span><input id="code"></span></div>'),
+    "link_in_the_container": ('<div><div><label>Enter verification code</label><a href="#"></a></div>'
+                              '<span><input id="code"></span></div>'),
+    "paragraph_as_the_container": ('<div><p><label>Enter verification code</label></p>'
+                                   '<span><input id="code"></span></div>'),
+    "section_as_the_container": ('<div><section><label>Enter verification code</label></section>'
+                                 '<span><input id="code"></span></div>'),
+}
+
+
+@needs_dom
+def test_the_compact_nested_shape_without_a_defect_is_accepted():
+    """Control for the compact negatives: they differ from this page by exactly one defect each."""
+    html = '<div><div><label>Enter verification code</label></div><span><input id="code"></span></div>'
+    with dom_case(html) as backend:
+        result, raw = enter(selector="#code")
+        state = snap(backend)
+    assert result == {"success": True, "filled_fields": 1} and CODE not in raw
+    assert state["values"] == [CODE]
+
+
+@needs_dom
+def test_the_same_label_with_visible_trailing_words_is_accepted():
+    """Control for the hidden-text negative: only the display:none on the trailing span differs."""
+    html = ('<div><div><label>Enter verification code <span>for the other account</span></label></div>'
+            '<span><input id="code"></span></div>')
+    with dom_case(html) as backend:
+        result, raw = enter(selector="#code")
+        state = snap(backend)
+    assert result == {"success": True, "filled_fields": 1} and CODE not in raw
+    assert state["values"] == [CODE]
+
+
+@needs_dom
+@pytest.mark.parametrize("name", sorted(_NESTED_NEGATIVES))
+def test_a_nested_label_that_is_not_plainly_the_fields_is_refused(name):
+    with dom_case(_NESTED_NEGATIVES[name]) as backend:
+        result, raw = enter(selector="#code")
+        state = snap(backend)
+    assert result["success"] is False and CODE not in raw
+    assert CODE not in state["values"] and state["events"] == []
