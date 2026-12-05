@@ -8,7 +8,7 @@ is the inverse that ``restore_primary_runtime`` runs once its gates pass.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, NamedTuple, Optional, Tuple
+from typing import Any, NamedTuple, Optional, Tuple
 
 from utils import base_url_host_matches
 
@@ -28,7 +28,7 @@ class RouteEntryClient(NamedTuple):
     provider: Optional[str] = None
     requested_provider: Optional[str] = None
     runtime_binding: Any = None
-    capabilities: Optional[Dict[str, Any]] = None
+    capabilities: Optional[dict[str, Any]] = None
     pool_override: bool = False
     explicit_capabilities: bool = False
     wire_pinned: bool = False

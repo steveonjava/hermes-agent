@@ -7,7 +7,7 @@ import pytest
 from acp_adapter.session import SessionManager
 from hermes_cli.runtime_binding import RuntimeBinding, runtime_binding_state
 from persistence.conversation.sessions import NewSession
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401  (autouse closer)
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def _stored_acp_row(tmp_path, model_config):

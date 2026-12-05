@@ -6,7 +6,7 @@ import pytest
 
 from hermes_cli.runtime_binding import RuntimeBinding, runtime_binding_state
 from tests.agent import test_retained_named_routes as route_fixtures
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401  (autouse closer)
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tests.gateway.test_runtime_binding_integration import _real_runtime_agent
 
 
@@ -468,7 +468,7 @@ def _begin_real_temporary_surface(agent, standing, endpoint, surface, monkeypatc
         snapshot = CLIModelSwitchMixin._snapshot_model_runtime(cli)
         assert CLIModelSwitchMixin._stage_and_swap_model(cli, temporary, cli.model)
         return lambda: CLIModelSwitchMixin._restore_model_runtime_snapshot(cli, snapshot)
-    agent._session_db, last_config = _durable_session(tmp_path, "synthetic-session", agent.model)
+    agent._session_db, _ = _durable_session(tmp_path, "synthetic-session", agent.model)
     session = {"agent": agent, "session_key": "synthetic-session", "model_override": {
         "model": agent.model, "provider": standing.get("requested_provider") or standing["provider"],
         **({"runtime_binding": runtime_binding_state(standing["runtime_binding"])}
