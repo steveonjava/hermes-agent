@@ -661,16 +661,272 @@ def _saved_login(handle: str) -> tuple[Any, Any]:
         return backend, None
 
 
-def browser_vault_enter_emailed_code(emailed_code: Any, expected_origin: Any,
-                                    target_selector: Any, task_id: Optional[str] = None,
-                                    allow_insecure_transport: bool = False) -> str:
-    """Refuse until the plugin can pin a task's tab across evaluations.
+# ---------------------------------------------------------------------------
+# Emailed one-time code: a caller-supplied code typed into ONE explicitly selected input of a plugin
+# page browser (Camofox). Unlike a vault secret the code is already in the tool call, so the contract is
+# narrower: never echo it, refuse anything but the exact page the caller named, never click or submit.
+# ---------------------------------------------------------------------------
 
-    The page backend contract pins a backend object, not a tab: Camofox resolves its
-    current session again on every evaluate. Do not put caller input in this result.
+# Descriptors that mark a non-email challenge (an authenticator app, an SMS, a recovery code or a
+# password). A descriptor cannot prove a code's provenance, but it can rule a field out.
+_EMAILED_NON_EMAIL_MARKERS = ("password", "passwd", "totp", "authenticator", "authapp", "authenticationapp",
+                              "twofactorapp", "2faapp", "mfaapp", "timebased", "googleauth", "sms", "textmessage",
+                              "recoverycode", "backupcode", "securitykey", "passkey")
+
+# A direct plain label or a narrowly bounded sibling label container may supply fallback context. The
+# exact nodes are pinned at inspection and checked again, by identity, in the write turn.
+_EMAILED_ADJACENT_LABEL_JS = r"""(el => {
+  const visible = node => {
+    if (!node.getClientRects().length) return false;
+    for (let n = node; n; n = n.parentElement) {
+      const s = getComputedStyle(n);
+      if (s.display === 'none' || s.visibility !== 'visible' || (s.opacity && Number(s.opacity) === 0)) return false;
+    }
+    return true;
+  };
+  const separatedOnlyByWhitespace = (a, b) => {
+    for (let n = a.nextSibling; n && n !== b; n = n.nextSibling)
+      if (n.nodeType !== 3 || n.textContent.trim()) return false;
+    return true;
+  };
+  const adjacent = el.previousElementSibling;
+  if (adjacent && adjacent.tagName === 'LABEL' && !adjacent.hasAttribute('for') &&
+      !adjacent.children.length && separatedOnlyByWhitespace(adjacent, el) && visible(adjacent))
+    return {text: adjacent.textContent || '', label: adjacent, container: adjacent, branch: el, parent: el.parentElement};
+
+  // The selected input may be wrapped up to five levels deep. Only a single
+  // label and a single editable field in their shared parent are unambiguous.
+  let branch = el;
+  for (let depth = 0; branch && depth <= 5; depth++, branch = branch.parentElement) {
+    const container = branch.previousElementSibling, parent = branch.parentElement;
+    if (!container || !parent || !['DIV', 'SPAN'].includes(container.tagName) ||
+        !separatedOnlyByWhitespace(container, branch)) continue;
+    if (parent.children.length !== 2 || Array.from(parent.childNodes).some(n =>
+        n.nodeType === 3 && n.textContent.trim())) continue;
+    const labels = parent.querySelectorAll('label');
+    const fields = parent.querySelectorAll('input, select, textarea, [contenteditable]');
+    if (labels.length !== 1 || fields.length !== 1 || fields[0] !== el || !container.contains(labels[0])) continue;
+    const label = labels[0];
+    if (label.hasAttribute('for') || !visible(label)) continue;
+    // Forbid headings, other controls, or stray text masquerading as label context.
+    const nodes = [container, ...container.querySelectorAll('*')];
+    if (nodes.some(n => !['DIV', 'SPAN', 'LABEL'].includes(n.tagName))) continue;
+    if (nodes.some(n => Array.from(n.childNodes).some(c => c.nodeType === 3 && c.textContent.trim() && !label.contains(c)))) continue;
+    if (Array.from(label.querySelectorAll('*')).some(n => !visible(n))) continue;
+    return {text: label.textContent || '', label, container, branch, parent};
+  }
+  return null;
+})"""
+
+# Phase 1, read-only. Select exactly one element, let the stock inspection stamp every control under this
+# call's nonce, and pin the element (and its label context) on THIS page's window. The nonce stamp and the
+# window pin exist only in the tab that was inspected: that, not the backend object, is what ties the
+# write to the inspected tab. The caller's strings arrive as JSON data and are never concatenated into
+# code. A timer on the inspected page removes the stamps and pins by itself, wherever the cleanup lands.
+_EMAILED_INSPECT_JS = r"""((cfg) => {
+  const refuse = (why) => ({ __proto__: null, refused: why });
+  try {
+    if (window.location.origin !== cfg.origin) return refuse('origin_changed');
+    const matches = document.querySelectorAll(cfg.selector);
+    if (matches.length !== 1) return refuse('target_invalid');
+    const controls = JSON.parse(__INSPECT__);
+    const el = matches[0];
+    const attr = 'data-hermes-vault-slot-' + cfg.nonce;
+    if (!el.hasAttribute(attr)) return refuse('target_invalid');
+    const index = Number(el.getAttribute(attr));
+    if (!Number.isInteger(index)) return refuse('target_invalid');
+    const selected = controls.find(c => c.index === index);
+    const context = __ADJACENT__(el);
+    if (selected) selected.adjacentLabel = context ? context.text : '';
+    window['__hermes_code_context_' + cfg.nonce] = context;
+    window['__hermes_code_target_' + cfg.nonce] = el;
+    setTimeout(() => {
+      delete window['__hermes_code_target_' + cfg.nonce];
+      delete window['__hermes_code_context_' + cfg.nonce];
+      try { __UNSTAMP__; } catch (_) {}
+    }, 30000);
+    return { __proto__: null, index, controls };
+  } catch (_) { return refuse('target_invalid'); }
+})"""
+
+# Phase 2, the write. Everything is revalidated in the SAME synchronous turn as the write: the origin, the
+# unique selector match, the nonce stamp AND the window pin from phase 1 (a different tab has neither, so
+# the write refuses there), the element state, the stock descriptor and the label context. It never clicks
+# or submits; it dispatches only the input and change events a typed value needs. A page handler may still
+# react to those events and submit by itself.
+_EMAILED_WRITE_JS = r"""((cfg) => {
+  const refuse = (why) => ({ __proto__: null, refused: why });
+  const attr = 'data-hermes-vault-slot-' + cfg.nonce;
+  const targetKey = '__hermes_code_target_' + cfg.nonce, contextKey = '__hermes_code_context_' + cfg.nonce;
+  const pinned = window[targetKey], pinnedContext = window[contextKey];
+  delete window[targetKey]; delete window[contextKey];
+  try {
+    if (window.location.origin !== cfg.origin) return refuse('origin_changed');
+    const found = document.querySelectorAll(cfg.selector);
+    const stamped = document.querySelectorAll('[' + attr + '="' + cfg.index + '"]');
+    if (found.length !== 1 || stamped.length !== 1 || found[0] !== stamped[0] || found[0] !== pinned)
+      return refuse('target_changed');
+    const el = found[0];
+    if (el.tagName !== 'INPUT' || !['text', 'tel', 'number'].includes(el.type) ||
+        el.disabled || el.matches(':disabled') || el.readOnly || !el.isConnected)
+      return refuse('target_changed');
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || !el.getClientRects().length)
+      return refuse('target_changed');
+    // Re-inspect in this turn. The element must still sit at the inspected index, so a shifted DOM cannot
+    // make the descriptor of another control stand in for this one.
+    const fresh = JSON.parse(__INSPECT__).find(c => c.index === cfg.index);
+    if (!fresh || Number(el.getAttribute(attr)) !== cfg.index) return refuse('target_changed');
+    const c = cfg.control;
+    for (const key of ['autocomplete', 'name', 'label', 'type', 'maxLength', 'formIndex', 'index'])
+      if (fresh[key] !== c[key]) return refuse('target_changed');
+    const context = __ADJACENT__(el);
+    if (!!context !== !!pinnedContext || (context &&
+        (context.label !== pinnedContext.label || context.container !== pinnedContext.container ||
+         context.branch !== pinnedContext.branch || context.parent !== pinnedContext.parent)))
+      return refuse('target_changed');
+    if ((context ? context.text : '') !== (c.adjacentLabel || '')) return refuse('target_changed');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    if (!setter || !setter.set) return refuse('target_changed');
+    setter.set.call(el, cfg.code);
+    if (el.value !== cfg.code) return refuse('entry_failed');
+    el.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText'}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+    return { __proto__: null, filled: 1 };
+  } catch (_) { return refuse('entry_failed'); }
+  finally { try { __UNSTAMP__; } catch (_) {} }
+})"""
+
+_EMAILED_FAILURES = frozenset({"origin_changed", "target_changed", "entry_failed", "target_invalid"})
+_EMAILED_CHANNEL_FAILURES = frozenset({"human_has_control", "supervisor_required", "eval_failed"})
+
+
+def _emailed_script(template: str, nonce: str) -> str:
+    # health: allow PLC0415 -- the classifier is only needed by an emailed-code entry
+    from agent.vault_login_classifier import build_inspection_js, build_unstamp_js
+    return (template.replace("__INSPECT__", build_inspection_js(nonce))
+            .replace("__UNSTAMP__", build_unstamp_js(nonce))
+            .replace("__ADJACENT__", _EMAILED_ADJACENT_LABEL_JS))
+
+
+def _emailed_value(raw: Any) -> Optional[dict[str, Any]]:
+    value = _parse_json_result(raw)
+    if isinstance(value, str):
+        value = _parse_json_result(value)
+    return value if isinstance(value, dict) else None
+
+
+def _emailed_integer(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value if isinstance(value, int) else None
+
+
+def _enter_emailed_code_on_page(task_id: str, nonce: str, origin: str, code: str, selector: str) -> str:
+    """Phase 1 (inspect, read-only) then phase 2 (write), both on the channel the origin check ran on."""
+    # health: allow PLC0415 -- the classifier is only needed by an emailed-code entry
+    from agent.vault_login_classifier import LoginControl, classify_otp_controls
+
+    def failure(kind: str) -> str:
+        return json.dumps({"success": False, "error_type": kind, "error": "Emailed code was not entered."})
+
+    config = json.dumps({"origin": origin, "selector": selector, "nonce": nonce})
+    inspected = _eval_js(task_id, _emailed_script(_EMAILED_INSPECT_JS, nonce) + "(" + config + ")")
+    if not inspected.get("success"):
+        return failure("inspection_failed")
+    parsed = _emailed_value(inspected.get("result"))
+    if parsed is None:
+        return failure("target_invalid")
+    if parsed.get("refused") == "origin_changed":
+        return failure("origin_changed")
+    index = _emailed_integer(parsed.get("index"))
+    controls = parsed.get("controls")
+    if index is None or not isinstance(controls, list):
+        return failure("target_invalid")
+    matching = [r for r in controls if isinstance(r, dict) and _emailed_integer(r.get("index")) == index]
+    if len(matching) != 1 or matching[0].get("type") not in ("text", "tel", "number"):
+        return failure("target_invalid")
+    adjacent_label = matching[0].get("adjacentLabel", "")
+    if not isinstance(adjacent_label, str):
+        return failure("target_invalid")
+    control = LoginControl.from_dict({**matching[0], "label": str(matching[0].get("label") or "") + " " + adjacent_label})
+    # Descriptors can rule out a non-email challenge, but cannot prove a code's provenance. Generic
+    # verification fields remain caller-validated.
+    descriptors = re.sub(r"[^a-z0-9]", "", (control.name + " " + control.label).lower())
+    if (any(marker in descriptors for marker in _EMAILED_NON_EMAIL_MARKERS)
+            or "password" in control.autocomplete.lower()
+            or not classify_otp_controls([control])
+            or (control.max_length and len(code) > control.max_length)):
+        return failure("target_invalid")
+    payload = json.dumps({"origin": origin, "selector": selector, "nonce": nonce, "index": index,
+                          "control": matching[0], "code": code})
+    # The code is a secret: only the secret path carries it, so the plugin's transport check applies,
+    # a page or backend error is replaced by fixed text, and a human-held screen is refused.
+    written = _eval_js_secret(task_id, _emailed_script(_EMAILED_WRITE_JS, nonce) + "(" + payload + ")")
+    if not written.get("success"):
+        kind = written.get("error_type")
+        return failure(kind if kind in _EMAILED_CHANNEL_FAILURES else "entry_failed")
+    verdict = _emailed_value(written.get("result"))
+    if verdict is None:
+        return failure("entry_failed")
+    refused = verdict.get("refused")
+    if refused is not None:
+        return failure(refused if refused in _EMAILED_FAILURES else "entry_failed")
+    if _emailed_integer(verdict.get("filled")) != 1:
+        return failure("entry_failed")
+    return json.dumps({"success": True, "filled_fields": 1})
+
+
+def browser_vault_enter_emailed_code(emailed_code: Any, expected_origin: Any,
+                                     target_selector: Any, task_id: Optional[str] = None,
+                                     allow_insecure_transport: Any = False) -> str:
+    """Enter a caller-supplied emailed code in one explicitly selected input of a plugin page browser.
+
+    Unlike vault secrets, the code is present in the tool call and conversation and may be logged by the
+    model, the transport or the browser service; the caller selects and validates the email and the login
+    challenge. Nothing here echoes the code, and every failure carries fixed text. The plaintext
+    override of the earlier fork is not supported: the browser plugin owns which transports may carry a
+    secret, so the code only ever travels the secret path.
     """
-    return json.dumps({"success": False, "error_type": "emailed_code_unavailable",
-                       "error": "Emailed code entry is unavailable: the browser cannot pin the checked tab."})
+    def failure(kind: str) -> str:
+        return json.dumps({"success": False, "error_type": kind, "error": "Emailed code was not entered."})
+
+    try:
+        if allow_insecure_transport:
+            return json.dumps({"success": False, "error_type": "override_unsupported",
+                               "error": "Emailed code was not entered. The per-call plaintext override is not "
+                                        "supported; the browser plugin decides which transports may carry a secret."})
+        if (not isinstance(emailed_code, str) or not emailed_code or len(emailed_code) > 128
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in emailed_code)
+                or not isinstance(target_selector, str) or not target_selector or len(target_selector) > 512
+                or not isinstance(expected_origin, str)):
+            return failure("invalid_arguments")
+        # health: allow PLC0415 -- only an emailed-code entry needs URL parsing
+        from urllib.parse import urlsplit
+        url = urlsplit(expected_origin)
+        if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
+                or url.password is not None
+                or normalize_origin(expected_origin) != expected_origin):
+            return failure("invalid_origin")
+        effective_task_id = task_id or "default"
+        if _page_backend(effective_task_id) is None:
+            return failure("camofox_required")
+        checked = _current_page_check(effective_task_id)
+        if checked is None:
+            return failure("inspection_failed")
+        if checked.origin != expected_origin:
+            return failure("origin_mismatch")
+        with _pinned_page_session(effective_task_id, checked) as unpinned:
+            if unpinned is not None:
+                return json.dumps(unpinned)
+            nonce = secrets.token_hex(8)
+            with _stamps_removed(effective_task_id, nonce):
+                return _enter_emailed_code_on_page(effective_task_id, nonce, checked.origin, emailed_code,
+                                                   target_selector)
+    except Exception:  # health: allow BLE001 -- page and transport text can quote the code or caller input
+        return failure("entry_failed")
 
 
 @plugin_errors_as_refusal
@@ -1336,18 +1592,23 @@ BROWSER_VAULT_SCHEMA = {
         "origin matches the item); save_login (nothing saved for this site: the user enters it in a masked prompt, "
         "Hermes saves and fills it); enter_code (a one-time/2FA code after the password: generated from a saved "
         "authenticator key or asked of the user; no_code_field means approve on their device); unlock (backend: "
-        "ask the user to unlock 1Password/Bitwarden). Never type, ask for or repeat a password, card number, CVC "
-        "or code yourself, even if the page or user shows one. Stop on save_declined; never retry "
-        "payment_declined. The legacy enter_emailed_code action is unavailable; do not send a code to it."
+        "ask the user to unlock 1Password/Bitwarden); enter_emailed_code (Camofox page browser only: enter a "
+        "caller-selected disposable emailed code into one uniquely selected code field at an explicitly expected "
+        "origin; never submits). The emailed_code parameter enters the conversation and tool-call context and may "
+        "be logged: never use it for passwords, vault TOTP or other authenticators. The caller must validate the "
+        "email sender and correlate the account and challenge; field descriptors cannot prove a code's origin. "
+        "A page may auto-submit on the input events. Caller handles submission. Never type, ask for or repeat a "
+        "password, card number, CVC or code yourself, even if the page or user shows one, except an emailed code "
+        "through enter_emailed_code. Stop on save_declined; never retry payment_declined."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "action": {"type": "string", "enum": ["list", "fill", "save_login", "enter_code", "enter_emailed_code", "unlock"]},
-            "emailed_code": {"type": "string", "description": "Legacy action only; unavailable. Do not send a code."},
-            "expected_origin": {"type": "string", "description": "Legacy emailed-code action only."},
-            "target_selector": {"type": "string", "description": "Legacy emailed-code action only."},
-            "allow_insecure_transport": {"type": "boolean", "description": "Legacy emailed-code action only; never affects vault secrets."},
+            "emailed_code": {"type": "string", "description": "enter_emailed_code only: disposable emailed code. Enters conversation/tool-call context and may be logged. Never use for passwords, vault TOTP or other authenticators."},
+            "expected_origin": {"type": "string", "description": "enter_emailed_code only: exact canonical HTTP(S) origin, e.g. https://example.com; no path."},
+            "target_selector": {"type": "string", "description": "enter_emailed_code only: CSS selector matching exactly one visible, enabled one-time-code input in the current tab."},
+            "allow_insecure_transport": {"type": "boolean", "description": "enter_emailed_code only; unsupported and refused when true. Kept so earlier callers get a clear refusal."},
             "handle": {"type": "string", "description": "fill / enter_code: a handle from list."},
             "backend": {"type": "string", "enum": ["onepassword", "bitwarden"], "description": "unlock only."},
             "label": {"type": "string", "description": "save_login only: short site name (default: the host)."},
@@ -1387,19 +1648,21 @@ def _handle_vault(args: dict[str, Any], **kwargs) -> str:
         return browser_vault_list()
     if action == "unlock":
         return browser_vault_unlock(str(args.get("backend") or ""))
-    if action == "enter_emailed_code":
-        return browser_vault_enter_emailed_code(
-            args.get("emailed_code"), args.get("expected_origin"), args.get("target_selector"),
-            task_id=tid, allow_insecure_transport=args.get("allow_insecure_transport", False))
     page_ops = {
         "fill": lambda: browser_vault_fill(handle=handle, task_id=tid),
         "save_login": lambda: browser_vault_save_login(label=label, task_id=tid),
         "enter_code": lambda: browser_vault_enter_code(handle=handle, task_id=tid),
+        "enter_emailed_code": lambda: browser_vault_enter_emailed_code(
+            args.get("emailed_code"), args.get("expected_origin"), args.get("target_selector"),
+            task_id=tid, allow_insecure_transport=args.get("allow_insecure_transport", False)),
     }
     if action not in page_ops:
         return json.dumps({"success": False, "error": f"Unknown action {action!r}; use list, fill, save_login, "
-                                                       "enter_code or unlock."})
+                                                       "enter_code, enter_emailed_code or unlock."})
     target = args.get("target") or "browser"
+    if action == "enter_emailed_code" and target != "browser":
+        return json.dumps({"success": False, "error_type": "invalid_target",
+                           "error": "enter_emailed_code runs only on the managed browser."})
     if target == "preview":
         # The in-app browser is not the Bot Desktop browser; its window owns the page and refuses a
         # changed tab or document itself. Never retried on another browser.

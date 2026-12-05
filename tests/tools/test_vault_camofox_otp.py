@@ -89,11 +89,3 @@ readline.createInterface({input: process.stdin}).on('line', line => {
         assert page.evaluate("task", "document.children[0].getAttribute('data-hermes-vault-slot-n1')", secret=False) is None
         proc.stdin.close()
         proc.wait(timeout=5)
-
-
-def test_emailed_code_refuses_even_if_camofox_backend_has_a_page():
-    with patch.object(vault, "_page_backend") as backend:
-        raw = vault.browser_vault_enter_emailed_code("928374", "https://example.test", "#code", "task")
-    assert json.loads(raw)["error_type"] == "emailed_code_unavailable"
-    assert "928374" not in raw
-    backend.assert_not_called()
