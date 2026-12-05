@@ -192,3 +192,37 @@ def test_managed_worker_native_route_keeps_identity_and_selected_pool(tmp_path, 
     assert 'runtime_binding' not in route  # native: absence already means native pool discovery
     pinned = worker_route(_policy(config), {'api_key': KEY})  # a pinned key never borrows the pool
     assert 'credential_pool' not in pinned and pinned['runtime_binding'].credential_policy == 'key_override'
+
+
+def test_adoption_refuses_a_built_in_providers_route_override(monkeypatch):
+    """Resolution derives a route override only for a named provider entry; a built-in provider's saved
+    override would come back as native, so adoption refuses it instead of downgrading it."""
+    from persistence.core.errors import AuthorityRefusal
+    state = runtime_binding_state(RuntimeBinding('deepseek', 'deepseek', 'route_override'))
+    with pytest.raises(AuthorityRefusal, match='invalid_params'):
+        _adopt(monkeypatch, {'runtime_binding': state, 'provider': 'deepseek',
+                             'base_url': 'https://api.deepseek.example/v1'})
+
+
+def test_managed_worker_auto_selected_pool_reaches_the_real_agent(tmp_path, monkeypatch):
+    """The worker constructs as ``auto`` while the resolved route's pool belongs to the resolved provider;
+    the route names that provider so the constructor keeps the pool instead of dropping it."""
+    import hermes_cli.runtime_provider as rp
+    from gateway.session_worker_construct import worker_route
+    from tests.gateway.test_runtime_binding_integration import _real_runtime_agent
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    pool = SimpleNamespace(provider='deepseek')
+    runtime = {'provider': 'deepseek', 'requested_provider': 'deepseek', 'base_url': 'https://api.deepseek.example/v1',
+               'api_mode': 'chat_completions', 'api_key': 'sk-pool-0123456789abcdef', 'credential_pool': pool}
+    monkeypatch.setattr(rp, 'resolve_runtime_with_fallback', lambda *a, **k: (dict(runtime), None))
+    config = {'model': {'provider': 'auto', 'default': 'm1'}}
+    route = worker_route(_policy(config), {'api_key': None, 'provider': 'auto'})
+    assert route['provider'] == 'deepseek' and route['credential_pool'] is pool
+    agent = _real_runtime_agent({**runtime, **route, 'provider': route['provider']})
+    try:
+        assert agent._credential_pool is pool
+    finally:
+        agent.client.close()
+    # a pool that already matches the worker's own label is passed without renaming the provider
+    named = worker_route(_policy(_config(transport='chat_completions', caps=False)), {'api_key': None, 'provider': 'custom:alpha'})
+    assert 'provider' not in named

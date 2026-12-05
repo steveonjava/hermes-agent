@@ -253,8 +253,19 @@ def worker_route(policy, construct):
         # (Native absence of a binding already means native pool discovery, so none is passed.)
         if runtime.get('requested_provider'):
             route['requested_provider'] = runtime['requested_provider']
-        if runtime.get('credential_pool') is not None:
-            route['credential_pool'] = runtime['credential_pool']
+        pool = runtime.get('credential_pool')
+        if pool is not None:
+            route['credential_pool'] = pool
+            # The agent drops a pool that does not match its provider. An auto-selected route constructs
+            # as ``auto`` while the pool is the resolved provider's, so name the resolved provider then;
+            # a pool that already matches (a named ``custom:<name>``) keeps the worker's own label.
+            # Named aliases match only inside the session's frozen config, the scope the agent judges in.
+            from agent.credential_pool import credential_pool_matches_provider
+            from hermes_cli.runtime_provider import frozen_runtime_config
+            with frozen_runtime_config(frozen):
+                keeps = credential_pool_matches_provider(pool, construct.get('provider'), base_url=route['base_url'])
+            if runtime.get('provider') and not keeps:
+                route['provider'] = runtime['provider']
     return route
 
 

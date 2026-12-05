@@ -301,10 +301,20 @@ def adopt_legacy_session(authority, actor, row):
         if binding.credential_policy != 'route_override':
             params.pop('base_url', None)
             api_mode = None
-        # Resolution re-derives the policy from the launch request: an explicit endpoint is a route
-        # override, otherwise native. A saved policy that cannot be reproduced that way (a detached
-        # named route, or an override whose endpoint was not recorded) must not come back as native.
-        if binding.credential_policy != ('route_override' if params.get('base_url') else 'native'):
+        # Resolution re-derives the policy from the launch request: an explicit endpoint on a NAMED
+        # provider entry is a route override, anything else is native (a built-in provider's endpoint
+        # included). Adoption restores only a saved policy it can reproduce exactly and refuses the rest
+        # (a detached named route, an override whose endpoint was not recorded, a built-in override), so
+        # none comes back as native with pool discovery allowed. Fail closed by design: no row carries
+        # one of those shapes today, and resuming them needs the binding carried through the create request.
+        reproduced = 'native'
+        if params.get('base_url'):
+            from hermes_cli.runtime_provider import frozen_runtime_config
+            from hermes_cli.runtime_provider_custom import _get_named_custom_provider
+            with frozen_runtime_config(config):
+                if _get_named_custom_provider(binding.requested_provider, resolve_credentials=False) is not None:
+                    reproduced = 'route_override'
+        if binding.credential_policy != reproduced:
             raise AuthorityRefusal('invalid_params', field='runtime_binding',
                                    detail='the saved session credential policy cannot be restored; start it again')
         healed = binding.requested_provider  # its own route, like a healed entry; never re-derived below
