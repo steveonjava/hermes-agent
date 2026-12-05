@@ -194,7 +194,7 @@ async def test_gateway_committed_override_binding(one_turn):
     result.provider_label = "Beta"
     calls = []
     runner = SimpleNamespace(_session_db=None, _pending_model_notes={}, _session_model_overrides={},
-                             _claim_one_turn_restore=lambda *a: None, _evict_cached_agent=lambda k: calls.append(k),
+                             _claim_one_turn_restore=lambda *a: None, _evict_cached_agent=lambda k: calls.append(k), _peek_session_state=lambda k: None,
                              async_session_store=SimpleNamespace(set_model_override=AsyncMock()))
     ctx = SimpleNamespace(session_key="s", current_model="old", persist_global=False, restore_snapshot={})
     await GatewayModelCommandsMixin._record_model_switch(runner, result, ctx, source=None, one_turn=one_turn, picker=False)
@@ -249,10 +249,8 @@ def test_cli_constructor_receives_binding(monkeypatch):
     cli._single_query_mode = True
     cli.runtime_binding = binding
     cli._ensure_runtime_credentials.return_value = True
-    monkeypatch.setattr(cli_module, "_prepare_deferred_agent_startup", lambda: None)
-    monkeypatch.setattr("hermes_cli.mcp_startup.ensure_mcp_discovery_before_agent_build", lambda **kw: None)
     factory = MagicMock(side_effect=RuntimeError("stop after constructor capture"))
-    monkeypatch.setattr("run_agent.AIAgent", factory)
+    monkeypatch.setattr("hermes_cli.gateway_agent.GatewayAgent", factory)  # the CLI builds the gateway-backed agent
     CLIAgentSetupMixin._init_agent(cli, runtime_override={"runtime_binding": binding})
     assert factory.call_args.kwargs["runtime_binding"] == binding
 
@@ -391,7 +389,7 @@ async def test_cached_commit_evict_to_constructor_boundary(monkeypatch):
     overrides = {}
     runner = SimpleNamespace(_cached_agent_for=lambda k: agent, _session_db=None, _pending_model_notes={},
         _session_model_overrides=overrides, _session_model_override=lambda k: overrides.get(k),
-        _evict_cached_agent=lambda k: None, async_session_store=SimpleNamespace(set_model_override=AsyncMock()))
+        _evict_cached_agent=lambda k: None, _peek_session_state=lambda k: None, async_session_store=SimpleNamespace(set_model_override=AsyncMock()))
     ctx = SimpleNamespace(session_key="s", current_model="old", persist_global=False)
     assert GatewayModelCommandsMixin._switch_cached_agent_model(runner, result, ctx, False) is None
     await GatewayModelCommandsMixin._record_model_switch(runner, result, ctx, source=None, one_turn=False, picker=False)

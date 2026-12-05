@@ -41,9 +41,9 @@ def test_ordered_signature_recovery_retry_rebuild_resume(tmp_path, monkeypatch, 
     )[1]
     if durable:
         assert not _thinking_blocks(convert(request))
-        assert db.get_session_model_config_value("s1", "_anthropic_rejected_thinking", [])
+        assert db.sessions.get_model_config_value("s1", "_anthropic_rejected_thinking", [])
     else:
-        assert not db.get_session_model_config_value("s1", "_anthropic_rejected_thinking", [])
+        assert not db.sessions.get_model_config_value("s1", "_anthropic_rejected_thinking", [])
 
     assert canonical == before
     canonical = canonical[:-1] + _signed_turn("new", "new answer", "sig-new") + canonical[-1:]

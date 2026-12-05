@@ -1,18 +1,23 @@
 """Tests for CLI resume model restoration and /model session persistence.
 
 Covers _restore_session_model, _persist_model_switch_to_session (cli.py) and
-SessionDB.session_gateway_runtime (hermes_state.py) — the round trip that
+gateway_runtime (persistence/gateway/routing.py): the round trip that
 makes `hermes --resume` reopen a session on the model/provider it actually
 used instead of the ambient config default (#57588-class, #79536).
 """
 
 import copy
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 
 import cli as cli_mod
-from hermes_state import SessionDB
+from persistence.conversation.sessions import parse_model_config
+from persistence.gateway.routing import GatewayRuntime, gateway_runtime
+from tests.fixtures.storage_read import session_row
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 def _make_stub(**overrides):
@@ -38,7 +43,20 @@ def _row(model="glm-4.7", model_config=None):
     }
 
 
-# ── SessionDB.session_gateway_runtime ───────────────────────────────
+def _stored_runtime(meta):
+    """The route ``gateway_runtime`` reads off a session row dict, as resume reads it."""
+    meta = meta or {}
+    return gateway_runtime(parse_model_config(meta.get("model_config")), billing_provider=meta.get("billing_provider"),
+                           billing_base_url=meta.get("billing_base_url"))
+
+
+def _session_store(store):
+    """The CLI session store's two model-switch writes, applied through the storage handle ``store``."""
+    return SimpleNamespace(update_session_model=store.sessions.update_model,
+                           patch_session_model_config=store.sessions.patch_model_config)
+
+
+# ── gateway_runtime ───────────────────────────────
 
 
 def test_session_gateway_runtime_prefers_nested_key():
@@ -46,23 +64,23 @@ def test_session_gateway_runtime_prefers_nested_key():
         "gateway_runtime": {"provider": "custom:feather", "base_url": "https://f/v1"},
         "provider": "openrouter",
     })
-    runtime = SessionDB.session_gateway_runtime(meta)
-    assert runtime["provider"] == "custom:feather"
-    assert runtime["base_url"] == "https://f/v1"
+    runtime = _stored_runtime(meta)
+    assert runtime.provider == "custom:feather"
+    assert runtime.base_url == "https://f/v1"
 
 
 def test_session_gateway_runtime_falls_back_to_top_level_keys():
     # The TUI gateway's _runtime_model_config writes top-level keys only.
     meta = _row(model_config={"provider": "nous", "api_mode": "chat_completions"})
-    runtime = SessionDB.session_gateway_runtime(meta)
-    assert runtime == {"provider": "nous", "api_mode": "chat_completions"}
+    runtime = _stored_runtime(meta)
+    assert runtime == GatewayRuntime(provider="nous", api_mode="chat_completions")
 
 
 def test_session_gateway_runtime_tolerates_garbage():
-    assert SessionDB.session_gateway_runtime(None) == {}
-    assert SessionDB.session_gateway_runtime({}) == {}
-    assert SessionDB.session_gateway_runtime({"model_config": "{not json"}) == {}
-    assert SessionDB.session_gateway_runtime({"model_config": json.dumps([1, 2])}) == {}
+    assert _stored_runtime(None) == GatewayRuntime()
+    assert _stored_runtime({}) == GatewayRuntime()
+    assert _stored_runtime({"model_config": "{not json"}) == GatewayRuntime()
+    assert _stored_runtime({"model_config": json.dumps([1, 2])}) == GatewayRuntime()
 
 
 # ── _restore_session_model ──────────────────────────────────────────
@@ -233,13 +251,9 @@ def test_startup_resume_rehydrates_trusted_proxy_capabilities(tmp_path, monkeypa
     monkeypatch.setattr("hermes_cli.runtime_provider.load_config", lambda: config)
     monkeypatch.setattr(cli_mod, "get_tool_definitions", lambda *a, **k: [])
 
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(
-        session_id="startup-resume",
-        source="cli",
-        model="gpt-5.6-sol-chatgpt-tier",
-    )
-    db.patch_session_model_config(
+    db = storage_handle(tmp_path)
+    seed_session(db, "startup-resume", "cli", model="gpt-5.6-sol-chatgpt-tier")
+    db.sessions.patch_model_config(
         "startup-resume",
         {
             "gateway_runtime": {
@@ -249,7 +263,7 @@ def test_startup_resume_rehydrates_trusted_proxy_capabilities(tmp_path, monkeypa
             }
         },
     )
-    db.append_message("startup-resume", "user", "resume me")
+    seed_messages(db, "startup-resume", {"role": "user", "content": "resume me"})
 
     # Resume changes homes after CLI import; keep logging outside this routing fixture.
     import hermes_logging
@@ -257,7 +271,10 @@ def test_startup_resume_rehydrates_trusted_proxy_capabilities(tmp_path, monkeypa
     monkeypatch.setattr("hermes_logging.setup_logging", lambda **kwargs: None)
     monkeypatch.setattr("hermes_logging.setup_verbose_logging", lambda **kwargs: None)
     shell = cli_mod.HermesCLI(resume="startup-resume", compact=True, max_turns=1)
-    shell._session_db = db
+    from hermes_cli.gateway_session_store import GatewaySessionStore, SurfaceLabelReader
+    session_store = GatewaySessionStore(SimpleNamespace(final=False))
+    session_store._reader, session_store.persistence = SurfaceLabelReader(db), db
+    shell._session_db = session_store
     shell._console_print = lambda *a, **k: None
 
     assert shell._preload_resumed_session() is True
@@ -266,7 +283,6 @@ def test_startup_resume_rehydrates_trusted_proxy_capabilities(tmp_path, monkeypa
 
     monkeypatch.setattr(shell, "_install_tool_callbacks", lambda: None)
     monkeypatch.setattr(shell, "finalize_preloaded_skills", lambda: None)
-    monkeypatch.setattr(cli_mod, "_prepare_deferred_agent_startup", lambda: None)
     monkeypatch.setattr(
         "hermes_cli.mcp_startup.ensure_mcp_discovery_before_agent_build",
         lambda **kwargs: None,
@@ -278,18 +294,22 @@ def test_startup_resume_rehydrates_trusted_proxy_capabilities(tmp_path, monkeypa
         "openai_native_compaction": True
     }
 
-    with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
-        patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
-    ):
+    # The classic CLI hands the turn to the gateway: the resumed route (provider, endpoint, capability map)
+    # is what the gateway-backed agent is constructed with, and the gateway rebuilds the live agent from it.
+    built = MagicMock()
+    monkeypatch.setattr(shell, "_ensure_gateway_session", lambda: None)
+    with patch("hermes_cli.gateway_agent.GatewayAgent", built):
         assert shell._init_agent(
             model_override=turn_route["model"],
             runtime_override=turn_route["runtime"],
         ) is True
 
-    assert shell.agent.capabilities == {"openai_native_compaction": True}
-    assert shell.agent.runtime_capabilities == {"native_compaction": True}
+    kwargs = built.call_args.kwargs
+    assert kwargs["capabilities"] == {"openai_native_compaction": True}
+    assert kwargs["provider"] == "custom"
+    assert kwargs["requested_provider"] == "custom:trusted-proxy"
+    assert kwargs["base_url"] == "https://trusted-proxy.example/v1"
+    assert kwargs["api_mode"] == "codex_responses"
 
 
 # ── _persist_model_switch_to_session ────────────────────────────────
@@ -337,9 +357,9 @@ def test_persist_model_switch_clears_stale_route_keys(tmp_path, monkeypatch):
     provider, corrupting the wire protocol on TUI/desktop resume.
     """
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(session_id="stale1", source="cli", model="m0")
-    stub = _make_stub(_session_db=db, session_id="stale1")
+    store = storage_handle(tmp_path)
+    seed_session(store, "stale1", "cli", model="m0")
+    stub = _make_stub(_session_db=_session_store(store), session_id="stale1")
 
     class _First:
         new_model = "claude-x"
@@ -356,7 +376,7 @@ def test_persist_model_switch_clears_stale_route_keys(tmp_path, monkeypatch):
     stub._persist_model_switch_to_session(_First())
     stub._persist_model_switch_to_session(_Second())
 
-    meta = db.get_session("stale1")
+    meta = session_row(store, "stale1")
     config = json.loads(meta["model_config"])
     # Top-level keys: stale values deleted.
     assert config["provider"] == "openrouter"
@@ -368,9 +388,9 @@ def test_persist_model_switch_clears_stale_route_keys(tmp_path, monkeypatch):
     gw = config.get("gateway_runtime", {})
     assert gw.get("provider") == "openrouter"
     assert gw.get("api_mode") is None  # stale anthropic_messages erased
-    runtime = SessionDB.session_gateway_runtime(meta)
-    assert runtime["provider"] == "openrouter"
-    assert "api_mode" not in runtime
+    runtime = _stored_runtime(meta)
+    assert runtime.provider == "openrouter"
+    assert runtime.api_mode is None
 
 
 
@@ -432,6 +452,44 @@ def test_restore_session_model_heals_bare_custom_stored_rows(monkeypatch):
     assert stub.provider == "openrouter"
 
 
+def test_restore_session_model_recovers_route_from_billing_columns(monkeypatch):
+    """#136323 end-to-end: a CLI session that never ran /model has only the model column plus the
+    billing class/endpoint. Resume must run it on the custom entry that endpoint belongs to, not
+    the ambient default."""
+    import hermes_cli.runtime_provider as rp
+    monkeypatch.setattr(rp, "canonical_custom_identity",
+                        lambda base_url=None, model=None: "custom:glm")
+    monkeypatch.setattr(
+        "hermes_cli.runtime_provider.resolve_runtime_provider",
+        lambda **kw: {"base_url": "http://127.0.0.1:1234/v1", "api_key": "sk-glm"})
+    meta = _row(model="GLM-5.3")
+    meta["billing_provider"] = "custom"
+    meta["billing_base_url"] = "http://127.0.0.1:1234/v1"
+    stub = _make_stub()
+    stub._restore_session_model(meta)
+    assert stub.model == "GLM-5.3"
+    assert stub.provider == "custom:glm"
+    assert stub.requested_provider == "custom:glm"
+    assert stub.base_url == "http://127.0.0.1:1234/v1"
+    assert stub.api_key == "sk-glm"
+
+
+def test_restore_session_model_billing_custom_without_configured_entry_keeps_ambient(monkeypatch):
+    """The billing endpoint no longer matches any configured entry — the heal resolves nothing, so
+    the stored model is restored but the route stays ambient (the first turn surfaces the error)."""
+    import hermes_cli.runtime_provider as rp
+    monkeypatch.setattr(rp, "canonical_custom_identity",
+                        lambda base_url=None, model=None: None)
+    meta = _row(model="GLM-5.3")
+    meta["billing_provider"] = "custom"
+    meta["billing_base_url"] = "http://gone-endpoint/v1"
+    stub = _make_stub()
+    stub._restore_session_model(meta)
+    assert stub.model == "GLM-5.3"
+    assert stub.provider == "openrouter"
+    assert stub.base_url == "https://openrouter.ai/api/v1"
+
+
 def test_restore_session_model_rederives_per_model_wire_for_opencode_rows(monkeypatch):
     """A row persisted while an opencode-go session ran an anthropic_messages model (MiniMax) must not
     pin that wire onto a chat_completions model on resume — api_mode and the relay URL follow the
@@ -457,13 +515,13 @@ def test_restore_session_model_rederives_per_model_wire_for_opencode_rows(monkey
 
 def test_round_trip_persist_then_restore(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(session_id="rt1", source="cli", model="ambient-model")
+    store = storage_handle(tmp_path)
+    seed_session(store, "rt1", "cli", model="ambient-model")
 
-    stub = _make_stub(_session_db=db, session_id="rt1")
+    stub = _make_stub(_session_db=_session_store(store), session_id="rt1")
     stub._persist_model_switch_to_session(_Result())
 
-    meta = db.get_session("rt1")
+    meta = session_row(store, "rt1")
     restored = _make_stub()
     restored._restore_session_model(meta)
     assert restored.model == "deepseek-v4-flash-free"
@@ -471,16 +529,16 @@ def test_round_trip_persist_then_restore(tmp_path, monkeypatch):
     assert restored.base_url == "https://oz/v1"
 
 
-# ── update_session_model provider persistence (#79536) ──────────────
+# ── sessions.update_model provider persistence (#79536) ──────────────
 
 
 def test_update_session_model_persists_provider(tmp_path, monkeypatch):
-    """update_session_model writes $.model + $.provider into model_config."""
+    """update_model writes $.model + $.provider into model_config."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(session_id="s1", source="cli", model="m0")
-    db.update_session_model("s1", "claude-x", provider="custom:feather")
-    meta = db.get_session("s1")
+    store = storage_handle(tmp_path)
+    seed_session(store, "s1", "cli", model="m0")
+    store.sessions.update_model("s1", "claude-x", provider="custom:feather")
+    meta = session_row(store, "s1")
     assert meta["model"] == "claude-x"
     config = json.loads(meta["model_config"])
     assert config["model"] == "claude-x"
@@ -490,11 +548,11 @@ def test_update_session_model_persists_provider(tmp_path, monkeypatch):
 def test_update_session_model_without_provider_preserves_existing(tmp_path, monkeypatch):
     """Without provider, existing $.provider is left untouched."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(session_id="s2", source="cli", model="m0")
-    db.update_session_model("s2", "claude-x", provider="custom:feather")
-    db.update_session_model("s2", "gpt-5.4")  # no provider
-    meta = db.get_session("s2")
+    store = storage_handle(tmp_path)
+    seed_session(store, "s2", "cli", model="m0")
+    store.sessions.update_model("s2", "claude-x", provider="custom:feather")
+    store.sessions.update_model("s2", "gpt-5.4")  # no provider
+    meta = session_row(store, "s2")
     config = json.loads(meta["model_config"])
     assert config["model"] == "gpt-5.4"
     assert config["provider"] == "custom:feather"  # preserved
@@ -503,17 +561,17 @@ def test_update_session_model_without_provider_preserves_existing(tmp_path, monk
 def test_update_session_model_null_model_config_with_provider(tmp_path, monkeypatch):
     """Provider persistence works when model_config starts as NULL."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(session_id="s3", source="cli", model="m0")
-    # model_config is NULL at creation — update_session_model must create it
-    db.update_session_model("s3", "claude-x", provider="minimax")
-    meta = db.get_session("s3")
+    store = storage_handle(tmp_path)
+    seed_session(store, "s3", "cli", model="m0")
+    # model_config is NULL at creation: update_model must create it
+    store.sessions.update_model("s3", "claude-x", provider="minimax")
+    meta = session_row(store, "s3")
     config = json.loads(meta["model_config"])
     assert config["model"] == "claude-x"
     assert config["provider"] == "minimax"
 
 
-# ── session_gateway_runtime billing_provider fallback (#85721) ─────
+# ── gateway_runtime billing_provider fallback (#85721) ─────
 
 
 def test_session_gateway_runtime_falls_back_to_billing_provider():
@@ -523,8 +581,8 @@ def test_session_gateway_runtime_falls_back_to_billing_provider():
         "model_config": None,
         "billing_provider": "minimax",
     }
-    runtime = SessionDB.session_gateway_runtime(meta)
-    assert runtime == {"provider": "minimax"}
+    runtime = _stored_runtime(meta)
+    assert runtime == GatewayRuntime(provider="minimax")
 
 
 def test_session_gateway_runtime_billing_provider_bare_bucket_ignored():
@@ -535,15 +593,15 @@ def test_session_gateway_runtime_billing_provider_bare_bucket_ignored():
             "model_config": None,
             "billing_provider": bare,
         }
-        assert SessionDB.session_gateway_runtime(meta) == {}
+        assert _stored_runtime(meta) == GatewayRuntime()
 
 
 def test_session_gateway_runtime_explicit_provider_wins_over_billing():
     """Explicit model_config provider takes precedence over billing_provider."""
     meta = _row(model_config={"provider": "nous"})
     meta["billing_provider"] = "minimax"
-    runtime = SessionDB.session_gateway_runtime(meta)
-    assert runtime == {"provider": "nous"}
+    runtime = _stored_runtime(meta)
+    assert runtime == GatewayRuntime(provider="nous")
 
 
 def test_session_gateway_runtime_billing_provider_fills_top_level_route_without_provider():
@@ -552,10 +610,70 @@ def test_session_gateway_runtime_billing_provider_fills_top_level_route_without_
     bucket still contributes nothing."""
     meta = _row(model_config={"base_url": "https://f/v1", "api_mode": "chat_completions"})
     meta["billing_provider"] = "minimax"
-    assert SessionDB.session_gateway_runtime(meta) == {
-        "provider": "minimax", "base_url": "https://f/v1", "api_mode": "chat_completions"}
+    assert _stored_runtime(meta) == GatewayRuntime(
+        provider="minimax", base_url="https://f/v1", api_mode="chat_completions")
     meta["billing_provider"] = "custom"
-    assert SessionDB.session_gateway_runtime(meta) == {"base_url": "https://f/v1", "api_mode": "chat_completions"}
+    assert _stored_runtime(meta) == GatewayRuntime(base_url="https://f/v1", api_mode="chat_completions")
+
+
+def test_session_gateway_runtime_bare_custom_falls_back_to_billing_base_url():
+    """#136323: plain CLI turns persist only the billing class + the endpoint they served. The
+    reader surfaces both so the bare-custom heal can recover custom:<name> instead of resume
+    recombining the stored model with the ambient default."""
+    meta = _row()
+    meta["billing_provider"] = "custom"
+    meta["billing_base_url"] = "http://127.0.0.1:1234/v1"
+    assert _stored_runtime(meta) == GatewayRuntime(
+        provider="custom", base_url="http://127.0.0.1:1234/v1")
+    # Without an endpoint there is nothing to attribute — stays filtered (ambient resume).
+    del meta["billing_base_url"]
+    assert _stored_runtime(meta) == GatewayRuntime()
+
+
+GLM_OLD, GLM_NEW = "http://10.0.0.5:8000/v1", "http://10.0.0.6:8000/v1"
+
+
+def _billing_only_meta():
+    meta = _row(model="GLM-5.3", model_config={"api_mode": "chat_completions"})
+    meta["billing_provider"] = "custom"
+    meta["billing_base_url"] = GLM_OLD
+    return meta
+
+
+def _custom_config(monkeypatch, *entries):
+    import hermes_cli.runtime_provider as rp
+    config = {"model": {"provider": "anthropic", "default": "claude-opus-5-5"}, "custom_providers": list(entries)}
+    monkeypatch.setattr(rp, "load_config", lambda: config)
+    monkeypatch.setattr(rp, "_get_model_config", lambda: config["model"])
+
+
+def test_stored_session_route_follows_a_custom_entry_that_moved(monkeypatch):
+    """The entry serving the chat's model now lives at a new URL: resume runs on the entry, which
+    resolves its own endpoint, not on the URL the chat last billed."""
+    from hermes_cli.cli_model_switch_mixin import stored_session_route
+    _custom_config(monkeypatch, {"name": "glm", "base_url": GLM_NEW, "api_key": "glm-key", "model": "GLM-5.3"})
+
+    route = stored_session_route(_billing_only_meta(), current_model="claude-opus-5-5", current_provider="anthropic")
+
+    assert route[:3] == ("GLM-5.3", "custom:glm", None)
+    assert route[4] is True
+
+
+def test_stored_session_route_drops_an_endpoint_no_entry_serves(monkeypatch):
+    from hermes_cli.cli_model_switch_mixin import stored_session_route
+    _custom_config(monkeypatch)
+
+    route = stored_session_route(_billing_only_meta(), current_model="claude-opus-5-5", current_provider="anthropic")
+
+    assert route == ("GLM-5.3", None, None, None, False)
+
+
+def test_session_gateway_runtime_bare_auto_ignores_billing_base_url():
+    """auto bills through the router — no attributable endpoint, stays filtered."""
+    meta = _row()
+    meta["billing_provider"] = "auto"
+    meta["billing_base_url"] = "http://127.0.0.1:1234/v1"
+    assert _stored_runtime(meta) == GatewayRuntime()
 
 
 def test_restore_session_model_restores_billing_provider_fallback():
@@ -568,3 +686,17 @@ def test_restore_session_model_restores_billing_provider_fallback():
     })
     assert stub.model == "glm-4.7"
     assert stub.provider == "minimax"
+
+
+def test_stored_session_route_heals_an_empty_provider_row_unless_the_main_slot_serves_it(monkeypatch):
+    """#132648, CLI twin of the TUI heal. A row with a model but no provider resumes on the entry that
+    declares the model, with that entry's own URL and wire (the row's may be stamps from turns that went to
+    the main slot). A row on the main slot's own model stays there."""
+    from hermes_cli.cli_model_switch_mixin import stored_session_route
+    _custom_config(monkeypatch, {"name": "glm", "base_url": GLM_NEW, "api_key": "***", "model": "GLM-5.3"},
+                   {"name": "proxy", "base_url": GLM_OLD, "api_key": "***", "model": "claude-opus-5-5"})
+    stamped = _row(model="GLM-5.3", model_config={"base_url": GLM_OLD, "api_mode": "anthropic_messages"})
+
+    assert stored_session_route(stamped, current_model="claude-opus-5-5", current_provider="anthropic")[:4] == (
+        "GLM-5.3", "custom:glm", None, None)
+    assert stored_session_route(_row(model="claude-opus-5-5"), current_model="x", current_provider="anthropic")[1] is None

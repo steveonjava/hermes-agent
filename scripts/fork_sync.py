@@ -153,7 +153,6 @@ def check_command():
         'tests/hermes_cli/test_model_switch_native_compaction_capabilities.py',
         'tests/hermes_cli/test_resume_model_restore.py',
         'tests/plugins/platforms/test_matrix_verification.py',
-        'tests/tools/test_browser_camofox_auth.py',
         'tests/tui_gateway/test_custom_provider_session_persistence.py',
         'tests/tui_gateway/test_make_agent_provider.py',
         'tests/hermes_cli/test_update_command.py',

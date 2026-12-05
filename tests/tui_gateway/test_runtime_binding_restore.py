@@ -6,7 +6,18 @@ import pytest
 
 from hermes_cli.runtime_binding import RuntimeBinding, runtime_binding_state
 from tests.agent import test_retained_named_routes as route_fixtures
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401  (autouse closer)
 from tests.gateway.test_runtime_binding_integration import _real_runtime_agent
+
+
+def _durable_session(home, key, model):
+    """A real storage handle holding the session row the runtime writer updates, and a reader for the
+    ``model_config`` it last wrote (the writer goes through ``sessions.replace_session_config``)."""
+    from persistence.conversation.sessions import NewSession
+    from tests.fixtures.storage_read import session_row
+    db = storage_handle(home)
+    db.sessions.create(NewSession(session_id=key, source="tui", model=model, model_config={}))
+    return db, lambda: json.loads(session_row(db, key)["model_config"])
 
 offline_context_metadata = route_fixtures.offline_context_metadata
 
@@ -29,21 +40,21 @@ def test_shared_url_persists_selected_binding(monkeypatch):
 
 @pytest.mark.parametrize("nested", [False, True])
 def test_common_reader_binding(nested):
-    from hermes_state import SessionDB
+    from persistence.gateway.routing import gateway_runtime
     binding = runtime_binding_state(RuntimeBinding("custom", "custom:beta"))
     route = {"provider": "custom:beta", "runtime_binding": binding}
     cfg = {"gateway_runtime": route} if nested else route
-    assert SessionDB.session_gateway_runtime({"model_config": json.dumps(cfg)})["runtime_binding"] == binding
+    assert gateway_runtime(json.loads(json.dumps(cfg))).runtime_binding == binding
 
 
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("bad", [None, {}, {"version": 9}])
 def test_common_reader_invalid_binding(nested, bad):
-    from hermes_state import SessionDB
+    from persistence.gateway.routing import gateway_runtime
     route = {"provider": "custom:beta", "runtime_binding": bad}
     cfg = {"gateway_runtime": route} if nested else route
     with pytest.raises(ValueError, match="runtime binding"):
-        SessionDB.session_gateway_runtime({"model_config": json.dumps(cfg)})
+        gateway_runtime(json.loads(json.dumps(cfg)))
 
 
 def test_tui_shallow_restore_carries_binding():
@@ -231,13 +242,12 @@ def test_compute_host_receiver_json_roundtrip_to_constructor(monkeypatch):
     assert session["model_override"]["runtime_binding"] == runtime_binding_state(binding)
 
 
-def test_once_postturn_writer_and_return_keep_standing_binding(monkeypatch):
+def test_once_postturn_writer_and_return_keep_standing_binding(monkeypatch, tmp_path):
     from tui_gateway import server
     from tui_gateway.compute_host import _history_meta
     standing = RuntimeBinding("custom", "custom:beta", "native")
     temporary = RuntimeBinding("custom", "custom:alpha", "key_override")
-    writes = []
-    db = SimpleNamespace(get_session=lambda key: {}, update_session_meta=lambda *a: writes.append(a))
+    db, last_config = _durable_session(tmp_path, "s", "standing")
     agent = SimpleNamespace(model="standing", provider="custom", requested_provider="custom:beta",
         base_url="https://standing.test", api_key="synthetic-standing", api_mode="chat_completions",
         runtime_binding=standing, _session_db=db)
@@ -260,7 +270,7 @@ def test_once_postturn_writer_and_return_keep_standing_binding(monkeypatch):
     assert session["one_turn_model_restore"] is first
     active_snapshot = session.pop("one_turn_model_restore")
     server._persist_live_session_runtime(session)
-    meta = json.loads(writes[-1][1])
+    meta = last_config()
     assert meta["model"] == "standing"
     assert meta["runtime_binding"] == runtime_binding_state(standing)
     returned = json.loads(json.dumps(_history_meta(session)))
@@ -268,7 +278,7 @@ def test_once_postturn_writer_and_return_keep_standing_binding(monkeypatch):
     server._restore_agent_model_runtime(agent, active_snapshot)
     server._persist_live_session_runtime(session)
     assert agent.runtime_binding == standing
-    assert json.loads(writes[-1][1])["runtime_binding"] == runtime_binding_state(standing)
+    assert last_config()["runtime_binding"] == runtime_binding_state(standing)
 
 
 @pytest.mark.parametrize("bad", [None, {}, {"version": 99}])
@@ -337,12 +347,8 @@ def test_real_one_turn_finally_restores_native_pool_recovery(tmp_path, monkeypat
     from tui_gateway import server
 
     agent, runtime, endpoint = _real_pooled_primary(tmp_path, monkeypatch)
-    writes = []
-    # Capture only the durable-writer boundary; route, SDK, snapshots and recovery stay real.
-    agent._session_db = SimpleNamespace(
-        get_session=lambda key: {}, update_session_meta=lambda *args: writes.append(args),
-        update_session_billing_route=lambda *args, **kwargs: None,
-    )
+    # The durable writer is real too (a storage handle); route, SDK, snapshots and recovery stay real.
+    agent._session_db, last_config = _durable_session(tmp_path, "synthetic-session", agent.model)
     session = {"agent": agent, "session_key": "synthetic-session", "model_override": {
         "model": agent.model, "provider": "custom:beta",
         "runtime_binding": runtime_binding_state(agent.runtime_binding),
@@ -377,7 +383,7 @@ def test_real_one_turn_finally_restores_native_pool_recovery(tmp_path, monkeypat
         assert agent.client.default_headers.get("X-Route") == "beta"
         assert agent._credential_pool is not None
         assert agent._credential_pool.provider == "beta"
-        restored = json.loads(writes[-1][1])
+        restored = last_config()
         assert restored["runtime_binding"] == runtime_binding_state(runtime["runtime_binding"])
         assert "primary_had_credential_pool" not in restored
         assert "_primary_had_credential_pool" not in restored
@@ -442,7 +448,7 @@ def test_real_cli_preferred_restore_keeps_native_pool_recovery(tmp_path, monkeyp
         agent.client.close()
 
 
-def _begin_real_temporary_surface(agent, standing, endpoint, surface, monkeypatch):
+def _begin_real_temporary_surface(agent, standing, endpoint, surface, monkeypatch, tmp_path):
     from hermes_cli.cli_model_switch_mixin import CLIModelSwitchMixin
     from hermes_cli.model_switch import ModelSwitchResult
     from tui_gateway import server
@@ -462,11 +468,7 @@ def _begin_real_temporary_surface(agent, standing, endpoint, surface, monkeypatc
         snapshot = CLIModelSwitchMixin._snapshot_model_runtime(cli)
         assert CLIModelSwitchMixin._stage_and_swap_model(cli, temporary, cli.model)
         return lambda: CLIModelSwitchMixin._restore_model_runtime_snapshot(cli, snapshot)
-    writes = []
-    agent._session_db = SimpleNamespace(
-        get_session=lambda key: {}, update_session_meta=lambda *args: writes.append(args),
-        update_session_billing_route=lambda *args, **kwargs: None,
-    )
+    agent._session_db, last_config = _durable_session(tmp_path, "synthetic-session", agent.model)
     session = {"agent": agent, "session_key": "synthetic-session", "model_override": {
         "model": agent.model, "provider": standing.get("requested_provider") or standing["provider"],
         **({"runtime_binding": runtime_binding_state(standing["runtime_binding"])}
@@ -508,7 +510,7 @@ def test_real_active_fallback_snapshot_keeps_primary_pool_provenance(tmp_path, m
         if not primary_pooled:
             # Adding a pool later cannot rewrite the known nonpooled departure.
             route_fixtures._write_route_pool("alpha", endpoint)
-        restore = _begin_real_temporary_surface(agent, runtime, endpoint, surface, monkeypatch)
+        restore = _begin_real_temporary_surface(agent, runtime, endpoint, surface, monkeypatch, tmp_path)
         if primary_pooled:
             restore()
             assert agent._credential_pool is not None
@@ -541,7 +543,7 @@ def test_real_one_turn_return_never_reattaches_exclusive_primary(tmp_path, monke
     try:
         assert agent.runtime_binding.credential_policy == policy
         assert agent._credential_pool is None
-        restore = _begin_real_temporary_surface(agent, runtime, endpoint, surface, monkeypatch)
+        restore = _begin_real_temporary_surface(agent, runtime, endpoint, surface, monkeypatch, tmp_path)
         with patch("agent.credential_pool.load_pool", side_effect=AssertionError("exclusive primary must not discover")) as load:
             restore()
         load.assert_not_called()
@@ -570,7 +572,7 @@ def test_real_legacy_none_pool_one_turn_keeps_native_lazy_semantics(tmp_path, mo
     agent = _real_runtime_agent(runtime)
     try:
         assert agent._credential_pool is None
-        restore = _begin_real_temporary_surface(agent, runtime, endpoint, surface, monkeypatch)
+        restore = _begin_real_temporary_surface(agent, runtime, endpoint, surface, monkeypatch, tmp_path)
         with patch("agent.credential_pool.load_pool", return_value=None) as load:
             restore()
         load.assert_not_called()

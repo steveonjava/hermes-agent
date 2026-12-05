@@ -118,9 +118,13 @@ def test_switch_snapshot_restore_uses_requested_pool_identity(tmp_path, monkeypa
         name: {"api": endpoint, "api_key": name + "-test-key"}
         for name in ("alpha", "beta")
     }})
-    from agent.credential_pool import load_pool
-    alpha_pool = load_pool("custom:alpha")
-    beta_pool = load_pool("custom:beta")
+    from agent.credential_pool import PooledCredential, load_pool
+    from hermes_cli.auth import write_credential_pool
+    for name in ("alpha", "beta"):  # operator-added (manual) rows: the entry-owned rows a named pool serves
+        write_credential_pool(name, [PooledCredential(
+            provider=name, id=f"{name}-0", label=name, source="manual", auth_type="api_key", priority=0,
+            access_token=name + "-test-key", base_url=endpoint).to_dict()])
+    alpha_pool, beta_pool = load_pool("alpha"), load_pool("beta")
     assert alpha_pool.select().runtime_api_key == "alpha-test-key"
     assert beta_pool.select().runtime_api_key == "beta-test-key"
     provider = "custom" if legacy else "custom:alpha"

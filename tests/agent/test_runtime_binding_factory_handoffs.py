@@ -133,6 +133,7 @@ def test_F5_child_runtime_keeps_own_binding(routes, real_constructor, configured
         creds = _resolve_delegation_credentials({"provider": "custom:alpha"} if configured else {}, parent)
         overrides = _credential_overrides(creds, {})
         overrides.pop("override_request_overrides")
+        overrides.pop("override_service_tier")
         runtime = _resolve_child_runtime(parent, {}, parent.api_key, model=None, **overrides)
         assert runtime.get("runtime_binding") is not None
         if configured:
@@ -167,6 +168,7 @@ def test_F5_raw_config_intent_survives_bundle(routes, real_constructor, hint, po
         assert binding.credential_policy == policy
         overrides = _credential_overrides(creds, {})
         overrides.pop("override_request_overrides")
+        overrides.pop("override_service_tier")
         runtime = _resolve_child_runtime(parent, {}, parent.api_key, model=None, **overrides)
         assert runtime["runtime_binding"] is binding
         assert runtime["requested_provider"] == "custom:alpha"

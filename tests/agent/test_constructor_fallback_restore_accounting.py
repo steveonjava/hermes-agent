@@ -13,6 +13,17 @@ from tests.agent.test_retained_switch_capability_contracts import switch_agent
 from tests.agent.test_trusted_anthropic_capabilities import MODEL, RELAY
 
 
+def _stable(runtime):
+    """A primary-runtime snapshot minus upstream's live ``route_verdicts`` stamp (a per-visit cache that
+    ``_stamp_primary_verdicts`` refreshes; the fork's capability/identity fields are what these tests pin)."""
+    from agent.route_verdicts import PRIMARY_VERDICTS_KEY
+    return {k: v for k, v in runtime.items() if k != PRIMARY_VERDICTS_KEY}
+
+
+_SEARCH_TOOLS = [{"type": "function", "function": {
+    "name": "search", "description": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}]
+
+
 @pytest.mark.parametrize("lifecycle", ["initial", "constructor_restore", "public_switch_restore"])
 def test_real_constructor_fallback_restore_preserves_accounting(switch_agent, monkeypatch, lifecycle):
     flags = {"anthropic_signed_thinking": True}
@@ -30,15 +41,15 @@ def test_real_constructor_fallback_restore_preserves_accounting(switch_agent, mo
                                   "api_mode": "anthropic_messages", "capabilities": {}}]
         agent._fallback_index = 0
         assert agent._try_activate_fallback()
-        assert agent._primary_runtime == primary
+        assert _stable(agent._primary_runtime) == _stable(primary)
         assert agent._restore_primary_runtime()
-        assert agent._primary_runtime == primary
+        assert _stable(agent._primary_runtime) == _stable(primary)
     def measure(size):
         history = _carrier(thinking="x" * size) + [{"role": "user", "content": "continue"}]
         for key in ("reasoning", "reasoning_content", "reasoning_details"):
             history[1].pop(key)
         unchanged = deepcopy(history)
-        kwargs = _build_anthropic_kwargs(agent, history, None, None, {})
+        kwargs = _build_anthropic_kwargs(agent, history, _SEARCH_TOOLS, None, {})
         wire = sum(estimate_tokens_rough(b.get("thinking", ""))
                    for b in _thinking_blocks(kwargs["messages"]))
         preflight = _preflight_request_tokens(agent, history, "")
@@ -82,7 +93,7 @@ def test_restore_old_schema_uses_saved_effective_wire_only_when_missing(
     agent._fallback_index = 0
     assert agent._try_activate_fallback()
     assert agent._restore_primary_runtime()
-    assert agent._primary_runtime == primary
+    assert _stable(agent._primary_runtime) == _stable(primary)
     expected = primary["api_mode"] if saved_wire is None else saved_wire
     assert agent.context_compressor.api_mode == expected
     assert (agent.context_compressor._native_anthropic_budget() is not None) is (saved_wire is None)
@@ -102,7 +113,7 @@ def test_constructor_fallback_restore_keeps_rejection_suppression(
     agent = switch_agent({"anthropic_signed_thinking": True})
     primary = deepcopy(agent._primary_runtime)  # Never amend this constructor snapshot.
     db = _session_db(tmp_path, "signed-lifecycle")
-    agent._session_db, agent.session_id = db, "signed-lifecycle"
+    agent._session_db, agent.persistence, agent.session_id = db, db, "signed-lifecycle"
     agent._persist_disabled = False
     agent.context_compressor.bind_session_state(db, agent.session_id)
     from agent.turn_context import _reset_per_turn_agent_state
@@ -115,7 +126,7 @@ def test_constructor_fallback_restore_keeps_rejection_suppression(
         SimpleNamespace(reason=FailoverReason.thinking_signature), TurnRetryState(), canonical, request,
     )
     assert canonical == before
-    assert db.get_session_model_config_value(agent.session_id, "_anthropic_rejected_thinking", [])
+    assert db.sessions.get_model_config_value(agent.session_id, "_anthropic_rejected_thinking", [])
 
     def measure(size):
         new_turn = _signed_turn("new question", "new answer", "sig-new", thinking="x" * size)
@@ -131,7 +142,7 @@ def test_constructor_fallback_restore_keeps_rejection_suppression(
             active_system_prompt="", original_user_message="continue",
             pending_moa_prepared_request=None, request_logger=logging.getLogger(__name__),
         )
-        kwargs = _build_anthropic_kwargs(agent, assembled.api_messages, None, None, {})
+        kwargs = _build_anthropic_kwargs(agent, assembled.api_messages, _SEARCH_TOOLS, None, {})
         blocks = _thinking_blocks(kwargs["messages"])
         trusted = bool(agent.capabilities.get("anthropic_signed_thinking"))
         assert [b.get("signature") for b in blocks if b.get("type") == "thinking"] == (
@@ -163,6 +174,6 @@ def test_constructor_fallback_restore_keeps_rejection_suppression(
         else:
             assert delta[0] == 0
             assert agent.context_compressor._native_anthropic_budget() is None
-        assert agent._primary_runtime == primary
+        assert _stable(agent._primary_runtime) == _stable(primary)
     assert canonical == before
     db.close()

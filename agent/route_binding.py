@@ -8,23 +8,44 @@ is the inverse that ``restore_primary_runtime`` runs once its gates pass.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 from utils import base_url_host_matches
 
 logger = logging.getLogger(__name__)
 
 
-def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: str) -> Optional[tuple[str, str]]:
-    """Swap ``agent`` onto ``entry`` (a fallback-chain-shaped dict). Returns ``(old_model,
-    old_provider)``, or None when the provider has no usable client. Sets ``_fallback_activated``
-    so the next turn's ``restore_primary_runtime`` reverts it; raises on a failed swap."""
+class RouteEntryClient(NamedTuple):
+    """What the fallback swap builds for an entry. ``client`` is None when the provider has no
+    usable client; ``model`` is normalized for the provider (a MoA entry keeps its preset name)."""
+
+    client: Any
+    model: str
+    api_mode_explicit: bool
+    api_mode: str
+    pool_choice: Any = None  # hermes_cli.runtime_provider.PoolChoice: the pool entry whose key the client carries
+    # What the named-route resolution decided, for the binder (defaults keep 4-field constructors valid).
+    provider: Optional[str] = None
+    requested_provider: Optional[str] = None
+    runtime_binding: Any = None
+    capabilities: Optional[Dict[str, Any]] = None
+    pool_override: bool = False
+    explicit_capabilities: bool = False
+    wire_pinned: bool = False
+    key_override: bool = False
+
+
+def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str, *,
+                               raw_codex: bool = True) -> RouteEntryClient:
+    """The client :func:`bind_route_entry` binds for ``entry``, shared with ``hermes fallback check
+    --live`` so a readiness probe talks to exactly what the swap would. ``raw_codex=False`` returns
+    the chat-completions adapter for Codex/Responses providers. A registry API-key provider's key
+    comes from its credential pool the way a direct pick takes it; the pool is not touched until the
+    caller commits ``pool_choice``."""
     from agent.auxiliary_client import resolve_provider_client
-    from agent.chat_completion_helpers import (
-        _fallback_api_mode_hint, _fallback_api_mode_resolved, _rebind_fallback_credential_pool,
-        _reresolve_fallback_reasoning_config, _rescope_fallback_extra_body, _update_fallback_context_compressor,
-    )
+    from agent.chat_completion_helpers import _fallback_api_mode_hint
     from hermes_cli.fallback_config import resolve_entry_api_key
+    from hermes_cli.runtime_provider import PoolChoice
     # Pass the entry's base_url/api_key so custom endpoints (Ollama Cloud) resolve instead
     # of falling through to OpenRouter defaults.
     base_url_hint = (entry.get("base_url") or "").strip() or None
@@ -32,7 +53,7 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     requested_provider = provider
     capabilities = {}
     pool_override = False
-    from hermes_cli.runtime_binding import RuntimeBinding, parse_runtime_binding
+    from hermes_cli.runtime_binding import parse_runtime_binding
     binding = parse_runtime_binding(entry.get("runtime_binding"))
     if binding is not None:
         from hermes_cli.runtime_provider_custom import _validate_runtime_binding
@@ -58,33 +79,63 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     explicit_capabilities = "capabilities" in entry
     if explicit_capabilities:
         capabilities = validate_capabilities(entry["capabilities"])
+    wire_pinned = bool(entry.get("api_mode") or entry.get("transport"))
     api_mode_explicit, api_mode = _fallback_api_mode_hint(entry, provider, base_url_hint)
     # Ollama Cloud: OLLAMA_API_KEY from env when the entry has no key. Host match, not
     # substring — GHSA-76xc-57q6-vm5m.
     if base_url_hint and base_url_host_matches(base_url_hint, "ollama.com") and not api_key_hint:
         from agent.secret_scope import get_secret
         api_key_hint = get_secret("OLLAMA_API_KEY") or None
-    # raw_codex=True: the main agent needs direct responses.stream() access for Codex providers.
+    choice = PoolChoice(model) if provider != "moa" else None  # MoA keys stay with the preset's own resolution
     client, _resolved_model = resolve_provider_client(
-        requested_provider, model=model, raw_codex=True, explicit_base_url=base_url_hint, explicit_api_key=api_key_hint,
-        api_mode=api_mode)
+        requested_provider, model=model, raw_codex=raw_codex, explicit_base_url=base_url_hint, explicit_api_key=api_key_hint,
+        api_mode=api_mode, pool_choice=choice)
+    if client is not None and raw_codex:
+        # The named resolver preserves entry headers but wraps Responses for auxiliary calls.
+        from agent.auxiliary_client import CodexAuxiliaryClient
+        if isinstance(client, CodexAuxiliaryClient):
+            client = client._real_client
+    if client is not None and provider != "moa":
+        try:
+            from hermes_cli.model_normalize import normalize_model_for_provider
+            model = normalize_model_for_provider(model, provider)
+        except Exception as norm_err:  # health: allow BLE001 -- a bad catalog entry keeps the raw id
+            logger.warning("Could not normalize fallback model %r for provider %r: %s", model, provider, norm_err)
+    return RouteEntryClient(
+        client, model, api_mode_explicit, api_mode, choice if client is not None else None,
+        provider=provider, requested_provider=requested_provider, runtime_binding=binding,
+        capabilities=capabilities, pool_override=pool_override, explicit_capabilities=explicit_capabilities,
+        wire_pinned=wire_pinned, key_override=bool(api_key_hint and entry.get("api_key")))
+
+
+def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: str, *,
+                     commit_pool_choice: bool = True) -> Optional[tuple[str, str]]:
+    """Swap ``agent`` onto ``entry`` (a fallback-chain-shaped dict). Returns ``(old_model,
+    old_provider)``, or None when the provider has no usable client. Sets ``_fallback_activated``
+    so the next turn's ``restore_primary_runtime`` reverts it; raises on a failed swap.
+    ``commit_pool_choice=False`` leaves the pool's pick uncounted in ``agent._route_pool_choice``
+    for a caller that may still refuse the route (it calls ``.commit()`` once it keeps it)."""
+    from agent.chat_completion_helpers import (
+        _fallback_api_mode_resolved, _rebind_fallback_credential_pool,
+        _reresolve_fallback_reasoning_config, _rescope_fallback_extra_body, _update_fallback_context_compressor,
+    )
+    from hermes_cli.provider_capabilities import validate_capabilities, TRUST_WIRES
+    from hermes_cli.runtime_binding import RuntimeBinding
+    # raw_codex=True: the main agent needs direct responses.stream() access for Codex providers.
+    route = resolve_route_entry_client(entry, provider, model)
+    client, model, api_mode_explicit, api_mode = route.client, route.model, route.api_mode_explicit, route.api_mode
+    requested_provider = route.requested_provider or provider
+    provider = route.provider or provider
+    binding, pool_override = route.runtime_binding, route.pool_override
+    capabilities = dict(route.capabilities or {})
     if client is None:
         return None
-    # The named resolver preserves entry headers but wraps Responses for auxiliary calls.
-    from agent.auxiliary_client import CodexAuxiliaryClient
-    if isinstance(client, CodexAuxiliaryClient):
-        client = client._real_client
     if provider == "moa":
         # A MoA entry means the preset itself, exactly like ``provider: moa`` in config. The client
         # is the preset's aggregator and only proves the preset resolves; bind the facade with the
         # same pins every other MoA build site uses (#112525, #112623).
         base_url, api_mode = "moa://local", "chat_completions"
     else:
-        try:
-            from hermes_cli.model_normalize import normalize_model_for_provider
-            model = normalize_model_for_provider(model, provider)
-        except Exception as norm_err:  # health: allow BLE001 -- moved verbatim from try_activate_fallback; a bad catalog entry keeps the raw id
-            logger.warning("Could not normalize fallback model %r for provider %r: %s", model, provider, norm_err)
         base_url = str(client.base_url)
         from hermes_cli.providers import is_actual_route
         if is_actual_route(provider, base_url):
@@ -92,13 +143,15 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
         elif not api_mode_explicit and api_mode == "chat_completions":
             api_mode = _fallback_api_mode_resolved(agent, provider, model, base_url)
 
-    if not explicit_capabilities and (entry.get("api_mode") or entry.get("transport")):
+    if not route.explicit_capabilities and route.wire_pinned:
         # A wire-only fallback override wins, but cannot carry inherited trust across wires.
         capabilities = {
             flag: False if enabled is True and flag in TRUST_WIRES and TRUST_WIRES[flag] != api_mode else enabled
             for flag, enabled in capabilities.items()
         }
     capabilities = validate_capabilities(capabilities, api_mode)
+    from agent.route_verdicts import reset_route_verdicts, save_primary_route_verdicts
+    save_primary_route_verdicts(agent)  # before the swap: stamped with the endpoint that earned them
     old_model, old_provider, old_base_url = agent.model, agent.provider, agent.base_url
     if not agent._fallback_activated:
         # Record live provenance before detach; constructor snapshots can predate pool attachment.
@@ -107,18 +160,19 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     # resolved instead of the previous model's stale value (#22387).
     agent._config_context_length = None
     agent.model, agent.provider, agent.requested_provider = model, provider, requested_provider
-    agent.runtime_binding = binding or RuntimeBinding(provider, requested_provider, "key_override" if api_key_hint and entry.get("api_key") else "native")
+    agent.runtime_binding = binding or RuntimeBinding(provider, requested_provider, "key_override" if route.key_override else "native")
     agent.capabilities = capabilities
     agent.base_url, agent.api_mode = base_url, api_mode
     # reasoning_content echo opt-in travels with the active provider; restore_primary_runtime reverts it.
     agent._reasoning_echo_flag = bool(entry.get("reasoning_echo", False))
     if hasattr(agent, "_transport_cache"):
         agent._transport_cache.clear()
-    from agent.turn_recovery_codex import reset_codex_reasoning_replay
-    reset_codex_reasoning_replay(agent)
+    reset_route_verdicts(agent)
     agent._fallback_activated = True
 
-    _rebind_fallback_credential_pool(agent, requested_provider, model, pool_override=pool_override)
+    choice = agent._route_pool_choice = route.pool_choice
+    _rebind_fallback_credential_pool(
+        agent, requested_provider, model, choice.pool if choice is not None else None, pool_override=pool_override)
     if provider == "moa":
         from agent.moa_loop import bind_moa_runtime
         bind_moa_runtime(agent, model)
@@ -135,6 +189,8 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     _update_fallback_context_compressor(agent)
     _reresolve_fallback_reasoning_config(agent)
     _rescope_fallback_extra_body(agent, old_model, old_provider, old_base_url)
+    if commit_pool_choice and choice is not None:
+        choice.commit()
     return old_model, old_provider
 
 
@@ -146,8 +202,8 @@ def reinstall_runtime_snapshot(agent: Any, rt: dict[str, Any]) -> None:
         _apply_primary_runtime_fields, _rebuild_primary_client, _restore_runtime_capabilities,
     )
     _apply_primary_runtime_fields(agent, rt)
-    from agent.turn_recovery_codex import reset_codex_reasoning_replay
-    reset_codex_reasoning_replay(agent)
+    from agent.route_verdicts import reset_route_verdicts
+    reset_route_verdicts(agent)
     _restore_runtime_capabilities(agent, rt)
     agent._use_prompt_caching = rt["use_prompt_caching"]
     # Default to native layout for snapshots predating the native-vs-proxy split.
@@ -168,7 +224,7 @@ def reinstall_runtime_snapshot(agent: Any, rt: dict[str, Any]) -> None:
     agent.context_compressor.capabilities = dict(getattr(agent, "capabilities", {}) or {})
     # Same rule as fallback activation: refresh an existing verdict only; never-probed sessions stay lazy.
     if getattr(agent, "_compression_feasibility_checked", False) is True:
-        from agent.conversation_compression import revalidate_compression_feasibility
+        from agent.conversation_compression_feasibility import revalidate_compression_feasibility
         revalidate_compression_feasibility(agent)
     # Older snapshots have no reasoning_config; keep the current value.
     saved_reasoning = rt.get("reasoning_config")
@@ -192,6 +248,8 @@ def reinstall_primary_runtime(
     _rebind_primary_credential_pool(
         agent, primary_provider, primary_model, matches_primary, load_primary_pool, prefetched_pool, prefetched
     )
+    from agent.route_verdicts import restore_primary_route_verdicts
+    restore_primary_route_verdicts(agent, rt)
     agent._fallback_activated = False
     agent._fallback_index = 0
     agent._rate_limit_backoff_count = 0

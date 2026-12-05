@@ -10,6 +10,17 @@ from run_agent import AIAgent
 from tests.agent.test_trusted_anthropic_capabilities import MODEL, RELAY
 
 
+def _stable(runtime):
+    """A primary-runtime snapshot minus upstream's live ``route_verdicts`` stamp (a per-visit cache that
+    ``_stamp_primary_verdicts`` refreshes; the fork's capability/identity fields are what these tests pin)."""
+    from agent.route_verdicts import PRIMARY_VERDICTS_KEY
+    return {k: v for k, v in runtime.items() if k != PRIMARY_VERDICTS_KEY}
+
+
+_SEARCH_TOOLS = [{"type": "function", "function": {
+    "name": "search", "description": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}]
+
+
 @pytest.fixture
 def switch_agent(tmp_path, monkeypatch):
     from hermes_cli.config import atomic_config_replace
@@ -133,7 +144,7 @@ def test_public_switch_propagates_destination_trust(switch_agent, monkeypatch, t
         for key in ("reasoning", "reasoning_content", "reasoning_details"):
             canonical[1].pop(key)
         before = deepcopy(canonical)
-        kwargs = _build_anthropic_kwargs(agent, canonical, None, None, {})
+        kwargs = _build_anthropic_kwargs(agent, canonical, _SEARCH_TOOLS, None, {})
         wire = sum(estimate_tokens_rough(b.get("thinking", "")) for b in _thinking_blocks(kwargs["messages"]))
         preflight = _preflight_request_tokens(agent, canonical, "")
         assembled = assemble_api_request(
@@ -163,7 +174,7 @@ def test_public_switch_propagates_destination_trust(switch_agent, monkeypatch, t
     assert agent._try_activate_fallback()
     assert agent.capabilities == {}
     assert agent.context_compressor._native_anthropic_budget() is None
-    assert agent._primary_runtime == primary
+    assert _stable(agent._primary_runtime) == _stable(primary)
     assert agent._restore_primary_runtime()
     assert agent.capabilities == flags
     assert agent.context_compressor.capabilities == flags

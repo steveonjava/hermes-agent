@@ -71,7 +71,7 @@ def test_gateway_key_pin_survives_live_commit_eviction_and_real_sdk_rebuild(tmp_
     # This is the real commit/rebuild/codec path, not a live SessionStore durability test.
     runner = SimpleNamespace(
         _cached_agent_for=lambda key: agent,
-        _session_model_overrides={}, _session_db=None,
+        _session_model_overrides={}, _session_db=None, _peek_session_state=lambda key: None,
         async_session_store=CodecStoreBoundary(),
         _evict_cached_agent=lambda key: evicted.append(key),
     )
@@ -157,8 +157,10 @@ def _routing_store(tmp_path, monkeypatch, row):
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     store = SessionStore(tmp_path, GatewayConfig())
-    store._db = SimpleNamespace(load_gateway_routing_entries=lambda **kwargs: {"s": json.dumps(row)},
-                                get_session=lambda sid: None)
+    # A real storage handle holds the row: the outer load reads it through ``routing.load_routing_entries``.
+    handle = store._routing_persistence
+    assert handle is not None, "the store must resolve a routing handle under the isolated home"
+    handle.routing.upsert_routing_entry("s", json.dumps(row), routing_scope=store._routing_scope())
     return store
 
 
@@ -291,7 +293,7 @@ def test_first_party_selector_current_binding_handoffs(tmp_path, monkeypatch, su
         asyncio.run(GatewayModelCommandsMixin._perform_model_switch(
             SimpleNamespace(), ctx, "new-model", "", None))
     elif surface == "tui":
-        from tui_gateway.model_switch import _apply_model_switch
+        from tui_gateway.server import _apply_model_switch
         with pytest.raises(ValueError, match="synthetic-stop-after-capture"):
             _apply_model_switch("s", {"agent": agent}, "new-model")
     else:
@@ -307,7 +309,7 @@ def test_first_party_selector_current_binding_handoffs(tmp_path, monkeypatch, su
 @pytest.mark.parametrize("has_key", [False, True])
 def test_tui_selector_without_agent_uses_known_override_not_profile(tmp_path, monkeypatch, has_key):
     from hermes_cli.runtime_binding import RuntimeBinding, runtime_binding_state
-    from tui_gateway.model_switch import _apply_model_switch
+    from tui_gateway.server import _apply_model_switch
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     atomic_config_replace(tmp_path / "config.yaml", {})
@@ -317,7 +319,7 @@ def test_tui_selector_without_agent_uses_known_override_not_profile(tmp_path, mo
         captured.update(kwargs)
         return SimpleNamespace(success=False, error_message="synthetic-stop-after-capture")
     monkeypatch.setattr("hermes_cli.model_switch.switch_model", selector)
-    monkeypatch.setattr("tui_gateway.model_switch._current_model_runtime",
+    monkeypatch.setattr("tui_gateway.server._current_model_runtime",
                         lambda *args: ("openrouter", "profile-model", "https://profile.example/v1", "synthetic-unrelated-profile-key"))
     override = {"model": "old-model", "provider": "custom", "base_url": "https://named.example/v1",
                 "runtime_binding": runtime_binding_state(binding)}
@@ -341,8 +343,8 @@ def test_selector_context_rejects_serialized_null_binding(tmp_path, monkeypatch,
         with pytest.raises(ValueError, match="runtime binding"):
             ctx.apply_override({"model": "m", "runtime_binding": None})
     else:
-        from tui_gateway.model_switch import _apply_model_switch
-        monkeypatch.setattr("tui_gateway.model_switch._current_model_runtime", lambda *args: ("openrouter", "m", "", ""))
+        from tui_gateway.server import _apply_model_switch
+        monkeypatch.setattr("tui_gateway.server._current_model_runtime", lambda *args: ("openrouter", "m", "", ""))
         def forbidden(**kwargs):
             pytest.fail("Invalid present binding reached native selector")
         monkeypatch.setattr("hermes_cli.model_switch.switch_model", forbidden)
@@ -473,7 +475,7 @@ def test_actual_gateway_database_fresh_process_restores_or_refuses_pin(tmp_path,
             store.set_model_override(key, override)
 
     runner = SimpleNamespace(
-        _session_db=None, _pending_model_notes={}, _session_model_overrides={},
+        _session_db=None, _pending_model_notes={}, _session_model_overrides={}, _peek_session_state=lambda key: None,
         async_session_store=AsyncStoreBoundary(), _evict_cached_agent=lambda key: None,
     )
     ctx = SimpleNamespace(session_key=entry.session_key, current_model="primary-model", persist_global=False)
