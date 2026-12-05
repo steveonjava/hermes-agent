@@ -218,7 +218,7 @@ def check_command():
     ]
     # The explicit CI venv avoids treating PM's installed source as live home state.
     prepare = ('CC=gcc CXX=g++ python -m pm.build_env --source "$PWD" --out "$PWD/.venv-fork-tests" '
-               '--group dev --group test --extra all --extra matrix')
+               '--group dev --group test --extra all --extra matrix --extra matrix-e2ee')
     checks = ('"$PWD/.venv-fork-tests/bin/python" scripts/fork_ci.py && '
               'env -u __HERMES_ACTIVATED HERMES_PYTHON="$PWD/.venv-fork-tests/bin/python" '
               'scripts/run_tests.sh --file-retries 0 -q ' + ' '.join(paths))

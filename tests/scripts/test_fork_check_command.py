@@ -38,6 +38,7 @@ def test_shared_command_runs_delta_guard_before_regressions(tmp_path, guard_exit
         "with pathlib.Path(os.environ['TRACE']).open('a',encoding='utf-8') as f:\n"
         " f.write('prepare\\n' if prepare else 'delta\\n')\n"
         "if prepare:\n"
+        " pathlib.Path(os.environ['PREPARE_ARGS']).write_text('\\n'.join(sys.argv[1:]),encoding='utf-8')\n"
         " p=pathlib.Path('.venv-fork-tests/bin/python');p.parent.mkdir(parents=True)\n"
         " shutil.copyfile(sys.argv[0],p);p.chmod(0o755)\n"
         "else:\n"
@@ -48,11 +49,18 @@ def test_shared_command_runs_delta_guard_before_regressions(tmp_path, guard_exit
     python.chmod(0o755)
     trace = tmp_path / "trace"
     runner_args = tmp_path / "runner-args"
+    prepare_args = tmp_path / "prepare-args"
     env = dict(os.environ, PATH=str(binary) + os.pathsep + os.environ["PATH"],
-               TRACE=str(trace), GUARD_EXIT=str(guard_exit), RUNNER_ARGS=str(runner_args))
+               TRACE=str(trace), GUARD_EXIT=str(guard_exit), RUNNER_ARGS=str(runner_args),
+               PREPARE_ARGS=str(prepare_args))
     result = subprocess.run(helper.check_command(), cwd=tmp_path, env=env,
                             capture_output=True, text=True, encoding="utf-8", check=False, timeout=20)
     assert result.returncode == guard_exit, result.stdout + result.stderr
+    # The test venv is built by this command, so every extra a retained suite imports must be named here:
+    # v0.23.6 moved python-olm out of `matrix` into `matrix-e2ee`, and the SAS verification suite needs it.
+    prepared = prepare_args.read_text(encoding="utf-8").splitlines()
+    extras = {prepared[i + 1] for i, arg in enumerate(prepared[:-1]) if arg == "--extra"}
+    assert {"all", "matrix", "matrix-e2ee"} <= extras, prepared
     stages = trace.read_text(encoding="utf-8-sig").splitlines()
     assert stages == (["prepare", "delta", "tests"] if not guard_exit else ["prepare", "delta"])
     if guard_exit:
