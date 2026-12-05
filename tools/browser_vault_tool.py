@@ -619,8 +619,32 @@ def _looks_like_phone(identifier: str) -> bool:
     return bool(_RE_PHONE.fullmatch(identifier)) and sum(ch.isdigit() for ch in identifier) >= 7
 
 
-_TAB_PROBES["otp"] = _deep_probe("input[autocomplete=one-time-code], input[name*=otp i], input[name*=code i], "
-                                  "input[id*=otp i], input[id*=code i], input[name*=totp i], input[aria-label*=code i]")
+# Tab selection is a prefilter only; inspection and classification still decide what to fill.
+# Walk open shadow roots exactly as the vault inspection does, and consider the same label sources.
+_TAB_PROBES["otp"] = r"""(() => {
+  const candidate = (el) => {
+    if (el.tagName !== 'INPUT' || el.disabled || el.readOnly ||
+        !['text', 'tel', 'number', 'password', ''].includes(el.type)) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || !el.getClientRects().length) return false;
+    if ((el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/).includes('one-time-code')) return true;
+    const labels = el.labels ? Array.from(el.labels, label => label.textContent || '') : [];
+    const root = el.getRootNode();
+    const aria = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map(id => {
+      const node = (root.getElementById ? root.getElementById(id) : null) || document.getElementById(id);
+      return node ? node.textContent || '' : '';
+    });
+    const text = [el.name, el.id, ...labels, el.getAttribute('aria-label'), ...aria,
+      el.getAttribute('placeholder'), el.getAttribute('title')].join(' ')
+      .normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const otp = /\b(?:one\s?time|verification|security|auth(?:entication|enticator)?|2fa|two\s?factor|mfa|totp|otp|passcode|sms)\b.*\b(?:code|pin|token)\b|\b(?:otp|totp|2fa|mfa|verification\s*code|passcode)\b/;
+    const magic = /\bmagic\s*code\b/.test(text);
+    if (magic && /(promo|coupon|discount|voucher|giftcard|checkout|redeem)/.test(text.replace(/\s/g, ''))) return false;
+    return otp.test(text) || magic;
+  };
+  const walk = root => Array.from(root.querySelectorAll('*')).some(el => candidate(el) || (el.shadowRoot && walk(el.shadowRoot)));
+  return walk(document);
+})()"""
 
 
 def _saved_login(handle: str) -> tuple[Any, Any]:
