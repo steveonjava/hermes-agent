@@ -344,7 +344,10 @@ class TestFallbackChainAdvancement:
                   return_value=(_mock_client(base_url="https://relay.example/v1"), "grok-4.5")),
         ):
             assert agent._try_activate_fallback() is True
-        assert (agent.provider, agent.api_mode) == (provider, expected)
+        # A providers: entry that owns the alias is a named custom route, which the fork labels ``custom``
+        # (requested identity stays the entry); the wire is the point of this contract.
+        owned = shadow == provider
+        assert (agent.provider, agent.api_mode) == ("custom" if owned else provider, expected)
 
 
 # ── Pool-rotation vs fallback gating (#11314) ────────────────────────────

@@ -28,7 +28,11 @@ def test_explicit_named_fallback_restores_primary_pool_and_rotation(tmp_path, mo
     pools = {name: _write_route_pool(name, endpoint) for name, endpoint in endpoints.items()}
     _write_route_pool("custom", endpoints["alpha"])
     from hermes_cli.auth import read_credential_pool
-    untouched = {name: read_credential_pool(name) for name in ("custom", "beta")}
+    def _state(name):
+        # v0.23.6 persists the request counter of a pool selected to serve a request; it only grows.
+        return [{k: v for k, v in row.items() if k != "request_count"} for row in read_credential_pool(name)]
+    counts = {name: [row.get("request_count", 0) for row in read_credential_pool(name)] for name in ("custom", "beta")}
+    untouched = {name: _state(name) for name in ("custom", "beta")}
     fallback = {"provider": "custom:beta", "model": "fallback-model"}
     if override in ("api_key", "both"):
         fallback["api_key"] = "synthetic-explicit-key"
@@ -60,7 +64,9 @@ def test_explicit_named_fallback_restores_primary_pool_and_rotation(tmp_path, mo
         rotated, _ = agent._recover_with_credential_pool(
             status_code=status_code, has_retried_429=True,
             error_context={"reset_at": time.time() + 3600})
-    assert {name: read_credential_pool(name) for name in untouched} == untouched
+    assert {name: _state(name) for name in untouched} == untouched
+    assert all(now >= was for name in counts
+               for now, was in zip((row.get("request_count", 0) for row in read_credential_pool(name)), counts[name]))
     failed = next(e for e in agent._credential_pool.entries() if e.id == "alpha-0")
     assert failed.last_error_code == status_code
     assert failed.last_error_reset_at is not None

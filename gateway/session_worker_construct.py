@@ -152,6 +152,18 @@ def _dict_list(value):
     return value is None or (isinstance(value, list) and all(isinstance(e, dict) for e in value))
 
 
+def _stamp_named_binding(runtime, requested, key, launch_url):
+    """The public resolver ends every route with ``runtime_binding`` (a bound key pins the credential,
+    an explicit endpoint detaches the pool); this earlier named-provider rung returns before it, so it
+    stamps the same non-secret authority, or a later refresh/rotation could replace a launch-pinned key."""
+    if runtime.get('runtime_binding') is None:
+        from hermes_cli.runtime_binding import RuntimeBinding
+        from hermes_cli.runtime_provider_custom import _binding_identity
+        runtime['runtime_binding'] = RuntimeBinding(runtime['provider'], _binding_identity(requested)[1],
+                                                    'key_override' if key else 'route_override' if launch_url else 'native')
+    return runtime
+
+
 def route_runtime(policy, frozen, model, key, *, fallback=True):
     """``(runtime, fallback_entry)`` for a launch-policy route: the session's FROZEN config and launch
     credential, walking its own fallback chain on an AuthError unless ``fallback=False`` (a session
@@ -177,7 +189,7 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
             explicit_api_key=key, explicit_base_url=launch_url,
             target_model=model, config=frozen)
         if runtime is not None:
-            return runtime, None
+            return _stamp_named_binding(runtime, provider, key, launch_url), None
         # Only a bound launch key is explicit: the frozen ``model.api_key`` is config, which the
         # resolver already reads from the frozen scope, so a URL-matched credential pool still
         # serves (and rotates on) the frozen endpoint.
@@ -220,8 +232,19 @@ def worker_route(policy, construct):
     if (api_mode == 'chat_completions' and runtime.get('provider') != 'custom'
             and not (frozen.get('model') or {}).get('api_mode')):
         api_mode = None
-    return {'api_key': construct['api_key'] or runtime.get('api_key'), 'base_url': runtime.get('base_url'),
-            'api_mode': api_mode}
+    caps = runtime.get('capabilities')
+    route = {'api_key': construct['api_key'] or runtime.get('api_key'), 'base_url': runtime.get('base_url'),
+             'api_mode': api_mode,
+             'capabilities': {k: v for k, v in caps.items() if isinstance(k, str) and isinstance(v, bool)}
+             if isinstance(caps, dict) else {}}
+    from hermes_cli.runtime_binding import allows_native_pool, parse_runtime_binding
+    binding = parse_runtime_binding(runtime.get('runtime_binding'))
+    if binding is not None and not allows_native_pool(binding):
+        # A pinned key or explicit endpoint is authority the agent must enforce. It validates the binding
+        # against the RESOLVED provider (``custom``), not the worker's ``custom:<name>`` selection.
+        route.update(runtime_binding=binding, requested_provider=binding.requested_provider,
+                     provider=runtime.get('provider'))
+    return route
 
 
 def checkpoint_agent_kwargs(config):

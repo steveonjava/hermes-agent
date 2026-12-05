@@ -117,6 +117,15 @@ def legacy_launch_params(row):
     return params, route.get('api_mode')
 
 
+def legacy_runtime_binding(row):
+    """The validated ``runtime_binding`` a legacy row persisted (authority, never a credential), or None.
+    A malformed one raises: a present binding fails closed."""
+    from hermes_cli.runtime_binding import parse_runtime_binding
+    from persistence.gateway.routing import gateway_runtime
+    return parse_runtime_binding(gateway_runtime(
+        row.model_config, billing_provider=row.billing_provider, billing_base_url=row.billing_base_url).runtime_binding)
+
+
 def bot_chat_row(row):
     """Main's Bot Chat rule for a stored row: the ``follow_profile_config`` marker, or, for a row
     written before the marker existed, the exact title ``Bot Chat``. False for no row (None)."""
@@ -281,6 +290,18 @@ def adopt_legacy_session(authority, actor, row):
     params, api_mode = legacy_bot_chat_launch(row, params, api_mode, config)
     model_cfg = config.get('model')
     healed = None
+    binding = legacy_runtime_binding(row)
+    if binding is not None:
+        # The row names its identity: an endpoint recorded beside it never re-derives or heals that
+        # identity, and a pinned key is never durable, so it cannot be resumed without the caller's key.
+        if binding.credential_policy == 'key_override':
+            raise AuthorityRefusal('invalid_params', field='runtime_binding',
+                                   detail='the saved session pinned its API key; start it again with the key')
+        params['provider'] = binding.requested_provider
+        if binding.credential_policy != 'route_override':
+            params.pop('base_url', None)
+            api_mode = None
+        healed = binding.requested_provider  # its own route, like a healed entry; never re-derived below
     if 'provider' not in params and params.get('model') and params['model'] != _profile_default(model_cfg):
         # A row with a model but no provider would run on the profile's slot, which serves another model
         # (#132648); its saved URL/wire may be stamps of exactly those misrouted turns.
@@ -300,7 +321,7 @@ def adopt_legacy_session(authority, actor, row):
             # credential (inline key, ${ENV} key, key_env) keeps its normal precedence.
             params.pop('provider', None)
             params.pop('base_url', None)
-        elif (_route_is_usage_stamp(row) and saved['base_url']
+        elif (binding is None and _route_is_usage_stamp(row) and saved['base_url']
                 and resolved_route(saved, config)[0] == 'custom' and not _configured_owner(saved, config)):
             # T21/F1: the only record is the usage stamp of a bare custom endpoint that no configured
             # entry serves any more (the profile's server moved). Pre-authority resume healed that stamp
@@ -315,7 +336,7 @@ def adopt_legacy_session(authority, actor, row):
             # the profile's when the saved row carried only a base_url (resolved by _endpoint_owner).
             dropped = tuple(k for k in ROUTE_BOUND_KEYS if k != 'provider')
             config['model'] = {k: v for k, v in model_cfg.items() if k not in dropped}
-            if saved['base_url']:
+            if saved['base_url'] and binding is None:
                 params['provider'] = _endpoint_owner(saved, config)
     policy = build_policy(params, config, private_secrets=private)
     if api_mode:

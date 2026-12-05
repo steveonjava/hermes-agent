@@ -125,6 +125,7 @@ def check_command():
         'tests/acp_adapter/test_runtime_binding_handoff.py',
         'tests/agent/test_runtime_binding_factory_handoffs.py',
         'tests/gateway/test_runtime_binding_api_handoff.py',
+        'tests/gateway/test_runtime_binding_gateway_owned_paths.py',
         'tests/cron/test_runtime_binding_factory.py',
         'tests/hermes_cli/test_custom_provider_extra_headers.py',
         'tests/agent/test_custom_provider_extra_headers_client.py',

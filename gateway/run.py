@@ -2194,7 +2194,9 @@ def _runtime_agent_kwargs(runtime: dict) -> dict:
         "command": runtime.get("command"),
         "args": list(runtime.get("args") or []),
         "credential_pool": runtime.get("credential_pool"),
-        "request_overrides": runtime.get("request_overrides")}
+        "request_overrides": runtime.get("request_overrides"),
+        "capabilities": {k: v for k, v in caps.items() if isinstance(k, str) and isinstance(v, bool)}
+        if isinstance(caps := runtime.get("capabilities"), dict) else {}}
 
 
 @dataclasses.dataclass(frozen=True)

@@ -124,8 +124,8 @@ def test_F2_curator_real_constructor_projection(routes, real_constructor, monkey
 
 @pytest.mark.parametrize("configured", [False, True])
 def test_F5_child_runtime_keeps_own_binding(routes, real_constructor, configured):
-    from tools.delegate_tool_config import _resolve_child_runtime, _resolve_delegation_credentials
-    from tools.delegate_tool import _credential_overrides
+    from agent.subagents.config import _resolve_child_runtime, _resolve_delegation_credentials
+    from agent.subagents.spawn import _credential_overrides
 
     parent = make_parent(real_constructor)
     child = None
@@ -156,8 +156,8 @@ def test_F5_child_runtime_keeps_own_binding(routes, real_constructor, configured
     ({"base_url": "https://alternate.example/v1"}, "route_override"),
     ({"base_url": "https://alternate.example/v1", "api_key": "synthetic-config-pin"}, "key_override")])
 def test_F5_raw_config_intent_survives_bundle(routes, real_constructor, hint, policy):
-    from tools.delegate_tool_config import _resolve_delegation_credentials, _resolve_child_runtime
-    from tools.delegate_tool import _credential_overrides
+    from agent.subagents.config import _resolve_delegation_credentials, _resolve_child_runtime
+    from agent.subagents.spawn import _credential_overrides
 
     parent = make_parent(real_constructor)
     try:
@@ -180,7 +180,7 @@ def test_F5_raw_config_intent_survives_bundle(routes, real_constructor, hint, po
 
 
 def test_F5_contradictory_bundle_rejected(routes, real_constructor):
-    from tools.delegate_tool_config import _resolve_child_runtime
+    from agent.subagents.config import _resolve_child_runtime
 
     parent = make_parent(real_constructor)
     try:
@@ -217,7 +217,7 @@ def test_F1_native_parent_fork_shares_pool_and_rotates(routes, real_constructor,
 
 
 def test_F5_production_child_builder_passes_binding(routes, real_constructor, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     parent = make_parent(real_constructor)
     seen = []
