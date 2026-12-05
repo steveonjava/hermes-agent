@@ -173,7 +173,7 @@ def test_adoption_refuses_a_saved_credential_policy_it_cannot_reproduce(monkeypa
 
 def test_adoption_restores_a_route_override_with_its_recorded_endpoint(monkeypatch):
     state = runtime_binding_state(RuntimeBinding('custom', 'custom:alpha', 'route_override'))
-    model, base_url, binding = _adopt(monkeypatch, {'runtime_binding': state, 'provider': 'custom',
+    _, base_url, binding = _adopt(monkeypatch, {'runtime_binding': state, 'provider': 'custom',
                                                     'base_url': 'https://alpha.example/v1'})
     assert base_url == 'https://alpha.example/v1' and binding.credential_policy == 'route_override'
 
