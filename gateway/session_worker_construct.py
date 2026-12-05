@@ -156,6 +156,9 @@ def _stamp_named_binding(runtime, requested, key, launch_url):
     """The public resolver ends every route with ``runtime_binding`` (a bound key pins the credential,
     an explicit endpoint detaches the pool); this earlier named-provider rung returns before it, so it
     stamps the same non-secret authority, or a later refresh/rotation could replace a launch-pinned key."""
+    # The public resolver tags every route with the identity it was asked for; a pooled named rung
+    # does not, and a binding naming ``custom:<name>`` beside no requested identity is contradictory.
+    runtime.setdefault('requested_provider', requested)
     if runtime.get('runtime_binding') is None:
         from hermes_cli.runtime_binding import RuntimeBinding
         from hermes_cli.runtime_provider_custom import _binding_identity
@@ -244,6 +247,14 @@ def worker_route(policy, construct):
         # against the RESOLVED provider (``custom``), not the worker's ``custom:<name>`` selection.
         route.update(runtime_binding=binding, requested_provider=binding.requested_provider,
                      provider=runtime.get('provider'))
+    else:
+        # A native route keeps the identity it was asked for and the pool it selected, as the in-process
+        # turn does, so credential rotation and the pool-aware primary restore work on the worker too.
+        # (Native absence of a binding already means native pool discovery, so none is passed.)
+        if runtime.get('requested_provider'):
+            route['requested_provider'] = runtime['requested_provider']
+        if runtime.get('credential_pool') is not None:
+            route['credential_pool'] = runtime['credential_pool']
     return route
 
 

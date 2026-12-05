@@ -301,6 +301,12 @@ def adopt_legacy_session(authority, actor, row):
         if binding.credential_policy != 'route_override':
             params.pop('base_url', None)
             api_mode = None
+        # Resolution re-derives the policy from the launch request: an explicit endpoint is a route
+        # override, otherwise native. A saved policy that cannot be reproduced that way (a detached
+        # named route, or an override whose endpoint was not recorded) must not come back as native.
+        if binding.credential_policy != ('route_override' if params.get('base_url') else 'native'):
+            raise AuthorityRefusal('invalid_params', field='runtime_binding',
+                                   detail='the saved session credential policy cannot be restored; start it again')
         healed = binding.requested_provider  # its own route, like a healed entry; never re-derived below
     if 'provider' not in params and params.get('model') and params['model'] != _profile_default(model_cfg):
         # A row with a model but no provider would run on the profile's slot, which serves another model

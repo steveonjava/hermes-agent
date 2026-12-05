@@ -131,3 +131,64 @@ def test_adopting_a_legacy_row_that_pinned_its_key_refuses_until_the_key_is_supp
 def test_adopting_a_legacy_row_with_a_malformed_binding_refuses(monkeypatch):
     with pytest.raises(ValueError):
         _adopt(monkeypatch, {'runtime_binding': {'version': 99}, 'provider': 'custom'})
+
+
+def test_pooled_named_route_builds_a_real_agent_with_its_binding(tmp_path, monkeypatch):
+    """A named provider served from its credential pool returns no requested identity; the route stamps
+    one with its binding so the real constructor accepts the pair instead of refusing it as contradictory."""
+    import hermes_cli.runtime_provider as rp
+    from gateway.run import _runtime_agent_kwargs
+    from gateway.session_worker_construct import route_runtime
+    from tests.gateway.test_runtime_binding_integration import _real_runtime_agent
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    config = _config(transport='chat_completions', caps=False)
+    pooled = {'provider': 'custom', 'base_url': 'https://alpha.example/v1', 'api_mode': 'chat_completions',
+              'api_key': 'sk-pool-0123456789abcdef', 'source': 'pool:custom:alpha', 'credential_pool': None}
+    monkeypatch.setattr(rp, '_try_resolve_from_custom_pool', lambda *a, **k: dict(pooled))
+    runtime, _ = route_runtime(_policy(config), config, 'm1', None)
+    assert runtime['requested_provider'] == 'custom:alpha'
+    kwargs = _runtime_agent_kwargs(runtime)
+    from hermes_cli.runtime_provider import frozen_runtime_config
+    with frozen_runtime_config(config):
+        agent = _real_runtime_agent(kwargs)
+    try:
+        assert agent.requested_provider == 'custom:alpha' and agent.runtime_binding.credential_policy == 'native'
+    finally:
+        agent.client.close()
+
+
+@pytest.mark.parametrize('policy, base_url', [('named_nonpool', 'https://alpha.example/v1'),
+                                              ('named_nonpool', None), ('route_override', None)])
+def test_adoption_refuses_a_saved_credential_policy_it_cannot_reproduce(monkeypatch, policy, base_url):
+    """Resolution re-derives native or route_override from the launch request, so a saved policy it
+    could not reproduce must refuse rather than silently come back as native (pool discovery allowed)."""
+    from persistence.core.errors import AuthorityRefusal
+    state = runtime_binding_state(RuntimeBinding('custom', 'custom:alpha', policy))
+    saved = {'runtime_binding': state, 'provider': 'custom'}
+    if base_url:
+        saved['base_url'] = base_url
+    with pytest.raises(AuthorityRefusal, match='invalid_params'):
+        _adopt(monkeypatch, saved)
+
+
+def test_adoption_restores_a_route_override_with_its_recorded_endpoint(monkeypatch):
+    state = runtime_binding_state(RuntimeBinding('custom', 'custom:alpha', 'route_override'))
+    model, base_url, binding = _adopt(monkeypatch, {'runtime_binding': state, 'provider': 'custom',
+                                                    'base_url': 'https://alpha.example/v1'})
+    assert base_url == 'https://alpha.example/v1' and binding.credential_policy == 'route_override'
+
+
+def test_managed_worker_native_route_keeps_identity_and_selected_pool(tmp_path, monkeypatch):
+    import hermes_cli.runtime_provider as rp
+    from gateway.session_worker_construct import worker_route
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    config = _config(transport='chat_completions', caps=False)
+    pool = object()
+    monkeypatch.setattr(rp, '_try_resolve_from_custom_pool', lambda *a, **k: {
+        'provider': 'custom', 'base_url': 'https://alpha.example/v1', 'api_mode': 'chat_completions',
+        'api_key': 'sk-pool-0123456789abcdef', 'source': 'pool:custom:alpha', 'credential_pool': pool})
+    route = worker_route(_policy(config), {'api_key': None})
+    assert route['credential_pool'] is pool and route['requested_provider'] == 'custom:alpha'
+    assert 'runtime_binding' not in route  # native: absence already means native pool discovery
+    pinned = worker_route(_policy(config), {'api_key': KEY})  # a pinned key never borrows the pool
+    assert 'credential_pool' not in pinned and pinned['runtime_binding'].credential_policy == 'key_override'
