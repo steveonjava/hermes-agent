@@ -152,6 +152,8 @@ def check_command():
         'tests/hermes_cli/test_kanban_db.py',
         'tests/hermes_cli/test_model_switch_custom_providers.py',
         'tests/hermes_cli/test_model_switch_native_compaction_capabilities.py',
+        'tests/hermes_cli/test_plugin_catalog_fork_pin.py',
+        'tests/hermes_cli/test_plugin_catalog.py',
         'tests/hermes_cli/test_resume_model_restore.py',
         'tests/plugins/platforms/test_matrix_verification.py',
         'tests/tui_gateway/test_custom_provider_session_persistence.py',

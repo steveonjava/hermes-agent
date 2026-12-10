@@ -635,9 +635,16 @@ def _prefer_in_tree_entry(tree: PluginCatalogEntry, live: PluginCatalogEntry, tr
     """For one entry present in both sources with a different pin: the newer catalog wins. Newer is
     decided by the checkout's catalog commit time vs the doc's ``generated_at`` when both resolve;
     otherwise by the entries' ``version`` labels when both parse; otherwise the live doc wins (a release
-    install's in-tree copy is frozen at release time)."""
+    install's in-tree copy is frozen at release time).
+
+    A checkout that pins the entry to a DIFFERENT repository than the doc has forked that plugin on
+    purpose (its own build at its own reviewed commit). The doc describes the other repository's build,
+    so however new it is it never replaces the fork's pin; the kill list, matched by name as well as by
+    repo, still blocks a removed entry."""
     if tree.sha == live.sha:
         return False
+    if _normalize_repo(tree.repo) != _normalize_repo(live.repo):
+        return True
     if tree_is_newer is not None:
         return tree_is_newer
     if tree.version and live.version:
