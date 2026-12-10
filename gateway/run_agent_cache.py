@@ -244,7 +244,7 @@ class GatewayAgentCacheMixin:
             and override.get("provider")
             and allows_native_pool(binding)
         ):
-            runtime_kwargs["credential_pool"] = _credential_pool_for_provider(override.get("provider"))
+            runtime_kwargs["credential_pool"] = _credential_pool_for_provider(override.get("provider"), model)
         return model, runtime_kwargs
 
     def _snapshot_session_model_override(self, session_key: str) -> dict:
@@ -697,7 +697,7 @@ class GatewayAgentCacheMixin:
         if source.platform != Platform.DISCORD:
             return None
         adapter = self._delivery_adapter_for(source)
-        guild_id = self._get_guild_id(event)
+        guild_id = self._voice_call_guild_for(event, source, adapter)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         if not (guild_id and adapter and hasattr(adapter, "get_voice_channel_context")):
             return None
         try:

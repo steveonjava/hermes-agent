@@ -490,18 +490,33 @@ def normalize_extra_headers(extra_headers: Any) -> dict[str, str]:
     return {str(k): str(v) for k, v in extra_headers.items() if v is not None}
 
 
+def _named_route_entry(entries: list[dict[str, Any]], provider_name: Optional[str]) -> Optional[dict[str, Any]]:
+    """The entry among *entries* (one URL's) that the route named *provider_name* runs on, else None."""
+    from hermes_cli.providers import custom_provider_aliases
+    wanted = str(provider_name or "").strip().lower().replace(" ", "-")
+    if not wanted:
+        return None
+    return next((e for e in entries if wanted in custom_provider_aliases(
+        str(e.get("name") or ""), str(e.get("provider_key") or ""))), None)
+
+
 def get_custom_provider_extra_headers(
     base_url: str,
     custom_providers: Optional[list[dict[str, Any]]] = None,
     config: Optional[dict[str, Any]] = None,
-    *, requested_provider: str = "",
-) -> dict[str, str]:
-    """Selected named entry's headers, or URL-based headers for an unnamed route.
-
-    SECURITY: values may carry credentials - callers must never log them.
-    A selected entry with no headers must not borrow another account's headers.
-    """
-    if requested_provider and requested_provider not in ("custom", "auto"):
+    provider_name: Optional[str] = None, *, requested_provider: str = "") -> dict[str, str]:
+    """``extra_headers`` of the route's entry. A named route (*provider_name*, or the keyword
+    *requested_provider*) gets only its own entry's block or none: the entry it names among those
+    serving *base_url*, else that named entry wherever it lives (a route override keeps its identity);
+    an unknown ``custom:<name>`` gets none. Two named routes on one URL are two accounts, so one's
+    header never rides with the other's key. An unnamed route takes the first route-matching entry
+    declaring any. SECURITY: values may carry credentials — callers must never log them."""
+    name = str(requested_provider or provider_name or "").strip()
+    entries = list(_entries_for_route(base_url, custom_providers, config))
+    owner = _named_route_entry(entries, name)
+    if owner is not None:
+        return normalize_extra_headers(owner.get("extra_headers"))
+    if name and name.lower() not in ("custom", "auto"):
         from hermes_cli.runtime_provider_custom import _get_named_custom_provider
         named_config = config
         if named_config is None and custom_providers is not None:
@@ -510,14 +525,12 @@ def get_custom_provider_extra_headers(
                               if isinstance(entry, dict) and entry.get("provider_key")},
                 "custom_providers": custom_providers,
             }
-        selected = _get_named_custom_provider(
-            requested_provider, config=named_config, resolve_credentials=False,
-        )
+        selected = _get_named_custom_provider(name, config=named_config, resolve_credentials=False)
         if selected is not None:
             return normalize_extra_headers(selected.get("extra_headers"))
-        if requested_provider.strip().lower().startswith("custom:"):
+        if name.lower().startswith("custom:"):
             return {}
-    for entry in _entries_for_route(base_url, custom_providers, config):
+    for entry in entries:
         headers = normalize_extra_headers(entry.get("extra_headers"))
         if headers:
             return headers
@@ -529,13 +542,11 @@ def apply_custom_provider_extra_headers_to_client_kwargs(
     base_url: str,
     custom_providers: Optional[list[dict[str, Any]]] = None,
     config: Optional[dict[str, Any]] = None,
-    *, requested_provider: str = "",
-) -> None:
+    provider_name: Optional[str] = None, *, requested_provider: str = "") -> None:
     """Merge per-provider ``extra_headers`` onto OpenAI client ``default_headers`` (provider wins
     over SDK defaults, most specific level). SECURITY: values may carry credentials; never log."""
     extra_headers = get_custom_provider_extra_headers(
-        base_url, custom_providers, config, requested_provider=requested_provider,
-    )
+        base_url, custom_providers, config, provider_name, requested_provider=requested_provider)
     if not extra_headers:
         return
     merged = dict(client_kwargs.get("default_headers") or {})
