@@ -922,7 +922,7 @@ def browser_vault_enter_emailed_code(emailed_code: Any, expected_origin: Any,
         from urllib.parse import urlsplit
         url = urlsplit(expected_origin)
         try:
-            url.port  # an out-of-range port raises here; it is an invalid origin, not a runtime failure
+            _ = url.port  # an out-of-range port raises here; it is an invalid origin, not a runtime failure
         except ValueError:
             return failure("invalid_origin")
         if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
