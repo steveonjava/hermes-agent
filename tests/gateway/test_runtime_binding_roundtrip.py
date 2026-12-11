@@ -36,7 +36,7 @@ def test_detached_override_never_discovers_pool(monkeypatch, policy):
                 "runtime_binding": runtime_binding_state(binding)}
     runner = SimpleNamespace(_session_model_override=lambda key: override)
     monkeypatch.setattr("gateway.run._credential_pool_for_provider",
-                        lambda p, *_: pytest.fail("pool discovery forbidden"))
+                        lambda p, *_, **__: pytest.fail("pool discovery forbidden"))
     _, runtime = GatewayAgentCacheMixin._apply_session_model_override(
         runner, "s", "default", {"api_key": "default", "credential_pool": object()})
     assert runtime["runtime_binding"] == binding
@@ -393,7 +393,7 @@ async def test_cached_commit_evict_to_constructor_boundary(monkeypatch):
     ctx = SimpleNamespace(session_key="s", current_model="old", persist_global=False)
     assert GatewayModelCommandsMixin._switch_cached_agent_model(runner, result, ctx, False) is None
     await GatewayModelCommandsMixin._record_model_switch(runner, result, ctx, source=None, one_turn=False, picker=False)
-    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda p, *_: pytest.fail("pool forbidden"))
+    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda p, *_, **__: pytest.fail("pool forbidden"))
     _, runtime = GatewayAgentCacheMixin._apply_session_model_override(runner, "s", "old", {})
     constructor_kwargs = _runtime_agent_kwargs(runtime)
     assert constructor_kwargs["runtime_binding"] == live_calls[0]["runtime_binding"] == binding
@@ -414,7 +414,7 @@ def test_actual_turn_fast_path_retains_authority(monkeypatch, policy):
     runner = SimpleNamespace(_resolve_session_key_or_none=lambda *a: "s",
         _rehydrate_session_model_override=lambda key: None, _peek_session_state=lambda key: state)
     monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda cfg: "default")
-    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda p, *_: pytest.fail("unexpected discovery"))
+    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda p, *_, **__: pytest.fail("unexpected discovery"))
     model, runtime = GatewayTurnMixin._resolve_session_agent_runtime(runner, session_key="s")
     assert model == "m"
     assert runtime.get("runtime_binding") == binding
@@ -432,7 +432,7 @@ def test_actual_turn_rejects_present_invalid_before_resolution(monkeypatch, bad)
     runner = SimpleNamespace(_resolve_session_key_or_none=lambda *a: "s",
         _rehydrate_session_model_override=lambda key: None, _peek_session_state=lambda key: state)
     monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda cfg: "default")
-    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda p, *_: None)
+    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda p, *_, **__: None)
     with pytest.raises(ValueError, match="runtime binding"):
         GatewayTurnMixin._resolve_session_agent_runtime(runner, session_key="s")
 
@@ -461,7 +461,7 @@ def test_actual_turn_credentialless_policy_boundary(monkeypatch, policy):
             assert kw["base_url"] == override["base_url"]
         return {"provider": "custom", "api_key": "synthetic-selected"}
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", resolve)
-    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda p, *_: None)
+    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda p, *_, **__: None)
     if policy == "key_override":
         with pytest.raises(ValueError, match="[Rr]e-supply"):
             GatewayTurnMixin._resolve_session_agent_runtime(runner, session_key="s")
@@ -490,7 +490,8 @@ def test_actual_gateway_provider_helper_handoff(monkeypatch):
         return {"provider": "custom", "requested_provider": "custom:beta", "runtime_binding": binding,
                 "api_key": "synthetic-selected", "base_url": kw["explicit_base_url"]}
     monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", resolve)
-    runtime = _resolve_runtime_agent_kwargs_for_provider("custom:beta", "m", binding, "https://alternate.test")
+    runtime = _resolve_runtime_agent_kwargs_for_provider(
+        "custom:beta", "m", runtime_binding=binding, base_url="https://alternate.test")
     route = GatewayTurnMixin._resolve_turn_agent_config(SimpleNamespace(), "hello", "m", runtime)
     assert calls[0]["runtime_binding"] == binding
     assert calls[0]["explicit_base_url"] == "https://alternate.test"

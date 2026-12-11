@@ -1,5 +1,6 @@
 """End-to-end contracts retained from legacy custom-provider routes."""
 
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ from hermes_cli.config import (
     atomic_config_replace,
     read_raw_config,
 )
-from hermes_cli.config_migrations import run_migrations
+from hermes_cli.config_migrations import MIGRATIONS, commit_migration, finish_migration_effects, run_migrations
 from hermes_cli.runtime_provider import resolve_runtime_provider
 
 
@@ -40,9 +41,12 @@ def test_legacy_capabilities_survive_conversion_migration_and_disk(tmp_path, mon
     converted = _custom_provider_entry_to_provider_config(legacy)
     assert converted["capabilities"] == capabilities
     atomic_config_replace(tmp_path / "config.yaml", {"_config_version": 11, "custom_providers": [legacy]})
-    results = {"config_added": [], "warnings": []}
-    run_migrations(11, results, quiet=True)
-    assert not results.get("warnings")
+    original = read_raw_config()
+    results, effects = {"config_added": [], "warnings": []}, []
+    migrated = run_migrations(11, results, quiet=True, config=deepcopy(original), effects=effects)
+    finish_migration_effects(effects, results)
+    assert not results.get("warnings") and "failed_step" not in results
+    assert commit_migration(migrated, original, MIGRATIONS[-1][0], 11, False)
     persisted = read_raw_config()
     assert "custom_providers" not in persisted
     assert persisted["providers"]["retained-relay"]["capabilities"] == capabilities

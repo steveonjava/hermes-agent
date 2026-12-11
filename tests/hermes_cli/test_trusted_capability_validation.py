@@ -96,7 +96,7 @@ def test_config_paths_reject_before_mutation(tmp_path, monkeypatch, value, path,
         if path == "conversion":
             _custom_provider_entry_to_provider_config(legacy)
         elif path == "migration":
-            _migrate_to_12({"config_added": [], "warnings": []}, quiet=True)
+            _migrate_to_12(config, {"config_added": [], "warnings": []}, quiet=True)
         else:
             get_compatible_custom_providers(config)
     assert config == original
@@ -174,12 +174,17 @@ def test_migration_dispatcher_reports_safe_rejection_without_losing_legacy_trust
         "name": "relay", "base_url": "https://relay.example/v1", "api_key": SECRET,
         "api_mode": "responses", "capabilities": {FLAGS[0]: SECRET},
     }]})
-    result = {"config_added": [], "warnings": []}
-    run_migrations(11, result, quiet=True)
-    assert any(FLAGS[0] in warning for warning in result["warnings"])
-    assert SECRET not in str(result) + caplog.text
     from hermes_cli.config import read_raw_config
-    assert read_raw_config()["custom_providers"][0]["capabilities"] == {FLAGS[0]: SECRET}
+    config = read_raw_config()
+    original = deepcopy(config)
+    result, effects = {"config_added": [], "warnings": []}, []
+    migrated = run_migrations(11, result, quiet=True, config=config, effects=effects)
+    assert any(FLAGS[0] in warning for warning in result["warnings"])
+    assert result["failed_step"] == 12
+    assert SECRET not in str(result) + caplog.text
+    assert config == original
+    assert migrated["custom_providers"][0]["capabilities"] == {FLAGS[0]: SECRET}
+    assert "providers" not in migrated
 
 
 @pytest.mark.parametrize("flag", FLAGS)
