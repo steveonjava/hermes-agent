@@ -468,6 +468,47 @@ class TestMatrixSelfProfileSync:
         assert "global self-profile avatar sync failed" in caplog.text
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing_operation", [
+        "get_displayname", "set_displayname", "get_avatar_url", "set_avatar_url",
+    ])
+    async def test_sync_failure_warning_redacts_exception_and_preserves_other_field(
+        self, failing_operation, caplog
+    ):
+        from plugins.platforms.matrix.adapter import MatrixAdapter
+
+        adapter = MatrixAdapter(PlatformConfig(extra={"self_profile": {
+            "display_name": "Test Bot",
+            "avatar_url": "mxc://example.org/test-avatar",
+        }}))
+        client = MagicMock()
+        client.get_displayname = AsyncMock(return_value="Old Bot")
+        client.set_displayname = AsyncMock()
+        client.get_avatar_url = AsyncMock(return_value="mxc://example.org/old-avatar")
+        client.set_avatar_url = AsyncMock()
+        secret = "DISTINCTIVE_TEST_SECRET_7c14c81e"
+        getattr(client, failing_operation).side_effect = RuntimeError(secret)
+        adapter._client = client
+        adapter._user_id = "@bot:example.org"
+
+        await adapter._sync_self_profile()
+
+        if "displayname" in failing_operation:
+            client.set_avatar_url.assert_awaited_once_with(
+                "mxc://example.org/test-avatar", check_current=False
+            )
+            warning = "global self-profile display-name sync failed"
+        else:
+            client.set_displayname.assert_awaited_once_with("Test Bot", check_current=False)
+            warning = "global self-profile avatar sync failed"
+        records = [record for record in caplog.records if warning in record.getMessage()]
+        assert len(records) == 1
+        assert records[0].levelname == "WARNING"
+        assert records[0].exc_info is None
+        assert records[0].stack_info is None
+        assert secret not in caplog.text
+        assert secret not in repr(records[0].args)
+
+    @pytest.mark.asyncio
     async def test_connect_syncs_profile_after_required_e2ee_setup(self):
         from plugins.platforms.matrix.adapter import MatrixAdapter
 
